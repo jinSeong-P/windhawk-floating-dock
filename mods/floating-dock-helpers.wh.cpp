@@ -2,7 +2,7 @@
 // @id              floating-dock-helpers
 // @name            Floating Dock Helpers
 // @description     macOS-style layout for a floating Windows 11 taskbar (tray next to the centered dock), hot corners for Start and Show desktop, Quick Settings that follows the tray
-// @version         1.0.9
+// @version         1.0.10
 // @author          jinSeong-P
 // @github          https://github.com/jinSeong-P
 // @homepage        https://github.com/jinSeong-P/windhawk-floating-dock
@@ -462,6 +462,7 @@ constexpr UINT kPanelCancellationDeferMs = 1;
 constexpr ULONGLONG kPanelMetricsWindowMs = 60000;
 constexpr size_t kMaxPopupNodes = 32;
 constexpr int kMaxPanelButtonAncestorDepth = 24;
+constexpr int kTaskbarPartSearchDepth = 24;
 
 struct Settings {
     bool groupedDock = true;
@@ -670,10 +671,10 @@ FrameworkElement GetTaskbarRoot(HWND taskbar) {
 
 // -----------------------------------------------------------------------------
 // Taskbar parts.
-// The taskbar root holds the dock (Taskbar.TaskbarFrame) and the system tray
-// (SystemTray.SystemTrayFrame). Their visible pills are one level down: the
-// dock's RootGrid, and the tray's SystemTrayFrameGrid inside a transparent
-// border.
+// The taskbar root holds the dock (Taskbar.TaskbarFrame). The system tray
+// (SystemTray.SystemTrayFrame) is a sibling on older builds and a descendant
+// of the frame on 26H2. The visible dock background and tray pill are measured
+// separately from those frames.
 // -----------------------------------------------------------------------------
 
 // The Taskbar Auto-Hide Motion mod pops the tray through the same transform
@@ -733,12 +734,53 @@ FindDescendant(DependencyObject const& parent, Match const& match, int depth) {
     return nullptr;
 }
 
+FrameworkElement DockBackground(FrameworkElement const& dock) {
+    auto background = FindDescendant(
+        dock,
+        [](FrameworkElement const& element) {
+            return winrt::get_class_name(element) ==
+                       L"Taskbar.TaskbarBackground" &&
+                   element.Name() == L"BackgroundControl";
+        },
+        8);
+    if (background && VisualTreeHelper::GetChildrenCount(background) > 0) {
+        if (auto content = VisualTreeHelper::GetChild(background, 0)
+                               .try_as<FrameworkElement>()) {
+            return content;
+        }
+    }
+
+    auto rootGrid = FindDescendant(
+        dock,
+        [](FrameworkElement const& element) {
+            return element.Name() == L"RootGrid";
+        },
+        2);
+    return rootGrid ? rootGrid : VisiblePart(dock);
+}
+
+FrameworkElement TrayVisual(FrameworkElement const& tray) {
+    if (tray.Name() == L"SystemTrayFrameGrid") {
+        return tray;
+    }
+    auto visual = FindDescendant(
+        tray,
+        [](FrameworkElement const& element) {
+            return element.Name() == L"SystemTrayFrameGrid";
+        },
+        16);
+    return visual ? visual : VisiblePart(tray);
+}
+
 struct DockParts {
     winrt::weak_ref<FrameworkElement> root;
     winrt::weak_ref<FrameworkElement> dock;
     winrt::weak_ref<FrameworkElement> tray;
+    winrt::weak_ref<FrameworkElement> dockBackground;
+    winrt::weak_ref<FrameworkElement> trayVisual;
     winrt::weak_ref<FrameworkElement> startButton;
     winrt::weak_ref<FrameworkElement> showDesktop;
+    bool nestedTray = false;
     // Placement follows size changes within the same layout pass, before the
     // frame renders, so the parts and the click-through region never show out
     // of place. The poll only covers what these miss.
@@ -788,6 +830,8 @@ void ApplyNativeTaskbarAlignment(HWND taskbar) {
 }
 
 void UpdateGroupedLayout(bool syncLayout);
+void UpdateIntegratedWindowRegion();
+void RestoreIntegratedWindowRegion();
 
 bool FindParts(HWND taskbar) {
     auto root = GetTaskbarRoot(taskbar);
@@ -797,25 +841,76 @@ bool FindParts(HWND taskbar) {
 
     FrameworkElement dock{nullptr};
     FrameworkElement tray{nullptr};
-    const int count = VisualTreeHelper::GetChildrenCount(root);
-    for (int i = 0; i < count; i++) {
-        auto part =
-            VisualTreeHelper::GetChild(root, i).try_as<FrameworkElement>();
-        if (!part) {
-            continue;
+    if (winrt::get_class_name(root) == L"Taskbar.TaskbarFrame") {
+        dock = root;
+    } else {
+        dock = FindDescendant(
+            root,
+            [](FrameworkElement const& element) {
+                return winrt::get_class_name(element) ==
+                       L"Taskbar.TaskbarFrame";
+            },
+            kTaskbarPartSearchDepth);
+    }
+
+    bool nestedTray = false;
+    if (dock) {
+        auto trayInFrame = FindDescendant(
+            dock,
+            [](FrameworkElement const& element) {
+                return winrt::get_class_name(element) ==
+                       L"SystemTray.SystemTrayFrame";
+            },
+            kTaskbarPartSearchDepth);
+        if (trayInFrame) {
+            tray = trayInFrame;
+            nestedTray = true;
         }
-        const auto className = winrt::get_class_name(part);
-        if (className == L"Taskbar.TaskbarFrame") {
-            dock = part;
-        } else if (std::wstring_view(className).find(L"SystemTray") !=
-                   std::wstring_view::npos) {
-            tray = part;
+    }
+
+    if (!tray) {
+        tray = FindDescendant(
+            root,
+            [](FrameworkElement const& element) {
+                return winrt::get_class_name(element) ==
+                       L"SystemTray.SystemTrayFrame";
+            },
+            kTaskbarPartSearchDepth);
+    }
+    if (!tray) {
+        const int count = VisualTreeHelper::GetChildrenCount(root);
+        for (int i = 0; i < count; i++) {
+            auto part =
+                VisualTreeHelper::GetChild(root, i).try_as<FrameworkElement>();
+            if (!part || part == dock) {
+                continue;
+            }
+            const auto className = winrt::get_class_name(part);
+            if (std::wstring_view(className).find(L"SystemTray") !=
+                std::wstring_view::npos) {
+                tray = part;
+                break;
+            }
         }
     }
     if (!dock || !tray) {
-        Trace(L"parts: dock %d, tray %d", dock != nullptr, tray != nullptr);
+        RECT client{};
+        RECT taskbarRect{};
+        HWND bridge = GetTaskbarDispatchWindow(taskbar);
+        GetClientRect(bridge, &client);
+        GetWindowRect(taskbar, &taskbarRect);
+        Trace(L"parts missing: root %s %.1fx%.1f, dock %d, tray %d, bridge "
+              L"%p client %ldx%ld, taskbar %ld,%ld-%ld,%ld",
+              winrt::get_class_name(root).c_str(), root.ActualWidth(),
+              root.ActualHeight(), dock != nullptr, tray != nullptr, bridge,
+              client.right - client.left, client.bottom - client.top,
+              taskbarRect.left, taskbarRect.top, taskbarRect.right,
+              taskbarRect.bottom);
         return false;
     }
+
+    auto dockBackground = DockBackground(dock);
+    auto trayVisual = TrayVisual(tray);
 
     auto startButton = FindDescendant(
         dock,
@@ -830,15 +925,19 @@ bool FindParts(HWND taskbar) {
             return e.Name() == L"ShowDesktopStack";
         },
         16);
-    Trace(L"parts: dock pill %s, tray pill %s, start %d, show desktop %d",
-          winrt::get_class_name(VisiblePart(dock)).c_str(),
-          winrt::get_class_name(VisiblePart(tray)).c_str(),
+    Trace(L"parts: dock background %s, tray visual %s, nested %d, start %d, "
+          L"show desktop %d",
+          winrt::get_class_name(dockBackground).c_str(),
+          winrt::get_class_name(trayVisual).c_str(), nestedTray,
           startButton != nullptr, showDesktop != nullptr);
 
     g_parts = DockParts{};
     g_parts.root = winrt::make_weak(root);
     g_parts.dock = winrt::make_weak(dock);
     g_parts.tray = winrt::make_weak(tray);
+    g_parts.dockBackground = winrt::make_weak(dockBackground);
+    g_parts.trayVisual = winrt::make_weak(trayVisual);
+    g_parts.nestedTray = nestedTray;
     if (startButton) {
         g_parts.startButton = winrt::make_weak(startButton);
     }
@@ -850,14 +949,17 @@ bool FindParts(HWND taskbar) {
         auto onSizeChanged = [](auto const&, auto const&) {
             if (!g_unloading.load(std::memory_order_acquire)) {
                 UpdateGroupedLayout(false);
+                UpdateIntegratedWindowRegion();
             }
         };
         g_parts.rootSizeChanged =
             root.SizeChanged(winrt::auto_revoke, onSizeChanged);
         g_parts.dockSizeChanged =
-            VisiblePart(dock).SizeChanged(winrt::auto_revoke, onSizeChanged);
+            (nestedTray ? dockBackground : VisiblePart(dock))
+                .SizeChanged(winrt::auto_revoke, onSizeChanged);
         g_parts.traySizeChanged =
-            VisiblePart(tray).SizeChanged(winrt::auto_revoke, onSizeChanged);
+            (nestedTray ? trayVisual : VisiblePart(tray))
+                .SizeChanged(winrt::auto_revoke, onSizeChanged);
     }
     return true;
 }
@@ -866,11 +968,13 @@ bool FindParts(HWND taskbar) {
 // rebuilt), looking again now and then, not on every call.
 bool EnsureParts() {
     if (g_parts.root.get() && g_parts.dock.get() && g_parts.tray.get() &&
+        g_parts.dockBackground.get() && g_parts.trayVisual.get() &&
         g_parts.startButton.get() && g_parts.showDesktop.get()) {
         return true;
     }
     if (GetTickCount64() < g_parts.nextLookup) {
-        return g_parts.root.get() && g_parts.dock.get() && g_parts.tray.get();
+        return g_parts.root.get() && g_parts.dock.get() && g_parts.tray.get() &&
+               g_parts.dockBackground.get() && g_parts.trayVisual.get();
     }
     const ULONGLONG nextLookup = GetTickCount64() + kPartsLookupRetryMs;
     try {
@@ -926,6 +1030,9 @@ void StopRegionNudge() {
 }
 
 void NudgeRegionAfterRender() {
+    if (g_parts.nestedTray) {
+        return;
+    }
     using winrt::Windows::UI::Xaml::Media::CompositionTarget;
     g_regionNudgeFrames = 0;
     if (g_regionNudgeToken) {
@@ -979,6 +1086,12 @@ void UpdateGroupedLayout(bool syncLayout) {
         auto dock = g_parts.dock.get();
         auto tray = g_parts.tray.get();
         if (!root || !dock || !tray) {
+            return;
+        }
+        if (g_parts.nestedTray) {
+            // Taskbar Styler lays out both parts inside TaskbarFrame on this
+            // build. Moving either XAML element here would offset it twice.
+            g_trayShiftDip = 0;
             return;
         }
 
@@ -1046,6 +1159,10 @@ void UpdateGroupedLayout(bool syncLayout) {
 // attached (the motion mod may be using it).
 void ResetGroupedLayout() {
     StopRegionNudge();
+    if (g_parts.nestedTray) {
+        g_trayShiftDip = 0;
+        return;
+    }
     try {
         for (auto const& weak : {g_parts.dock, g_parts.tray}) {
             if (auto part = weak.get()) {
@@ -1242,22 +1359,157 @@ winrt::Windows::Foundation::Rect BoundsIn(FrameworkElement const& element,
          std::max(width, 0.0f), std::max(height, 0.0f)});
 }
 
+constexpr double kIntegratedDockCornerRadiusDip = 10;
+constexpr double kIntegratedTrayCornerRadiusDip = 16;
+
+struct IntegratedRootGeometry {
+    double scale = 1;
+    double offsetX = 0;
+    double offsetY = 0;
+    double width = 0;
+    double height = 0;
+    HWND bridge = nullptr;
+    HWND window = nullptr;
+    POINT bridgeOrigin{};
+    RECT windowRect{};
+};
+
+std::optional<IntegratedRootGeometry>
+MeasureIntegratedRootGeometry(FrameworkElement const& root) {
+    HWND bridge = GetTaskbarDispatchWindow(g_taskbar);
+    HWND window = bridge ? GetAncestor(bridge, GA_ROOT) : nullptr;
+    if (!window) {
+        window = g_taskbar;
+    }
+
+    RECT client{};
+    POINT bridgeOrigin{};
+    RECT windowRect{};
+    if (!root || !IsWindow(bridge) || !IsWindow(window) ||
+        !GetClientRect(bridge, &client) ||
+        !ClientToScreen(bridge, &bridgeOrigin) ||
+        !GetWindowRect(window, &windowRect)) {
+        return std::nullopt;
+    }
+
+    UINT dpi = GetDpiForWindow(bridge);
+    if (!dpi) {
+        dpi = GetDpiForWindow(g_taskbar);
+    }
+    const double scale = dpi ? dpi / 96.0 : 1.0;
+    const double width = (client.right - client.left) / scale;
+    const double height = (client.bottom - client.top) / scale;
+    const double rootWidth = root.ActualWidth();
+    const double rootHeight = root.ActualHeight();
+    if (scale <= 0 || width <= 0 || height <= 0 || rootWidth <= 0 ||
+        rootHeight <= 0) {
+        return std::nullopt;
+    }
+
+    // The 26H2 taskbar frame is centered in the full-width content bridge.
+    // Usually the XAML root already spans the bridge. When the root is the
+    // centered frame itself, use its measured layout slot to recover the
+    // missing island offset. TransformToVisual(nullptr) supplies the exact
+    // offset on builds where the XAML tree exposes it.
+    double offsetX = std::max((width - rootWidth) / 2, 0.0);
+    double offsetY = std::max((height - rootHeight) / 2, 0.0);
+    try {
+        const auto origin =
+            root.TransformToVisual(nullptr).TransformPoint({0, 0});
+        if (origin.X > 0 && origin.X <= width - rootWidth + 2) {
+            offsetX = origin.X;
+        }
+        if (origin.Y > 0 && origin.Y <= height - rootHeight + 2) {
+            offsetY = origin.Y;
+        }
+    } catch (...) {
+    }
+
+    return IntegratedRootGeometry{scale,  offsetX,      offsetY,
+                                  width,  height,       bridge,
+                                  window, bridgeOrigin, windowRect};
+}
+
+winrt::Windows::Foundation::Rect
+BoundsOnIntegratedScreen(FrameworkElement const& element,
+                         FrameworkElement const& root,
+                         IntegratedRootGeometry const& geometry,
+                         Thickness const& inset = {}) {
+    auto bounds = BoundsIn(element, root, inset);
+    bounds.X += static_cast<float>(geometry.offsetX);
+    bounds.Y += static_cast<float>(geometry.offsetY);
+    return bounds;
+}
+
 // The corner sizes in DIPs, measured from the parts.
 std::optional<CornerPlacement> MeasureCorners(double scale) {
     auto root = g_parts.root.get();
     auto dock = g_parts.dock.get();
     auto tray = g_parts.tray.get();
     if (!root || !dock || !tray) {
+        Trace(L"corner measure missing parts: root %d dock %d tray %d host %p",
+              root != nullptr, dock != nullptr, tray != nullptr, g_taskbar);
         return std::nullopt;
     }
 
-    const double rootWidth = root.ActualWidth();
-    const double rootHeight = root.ActualHeight();
-    auto trayPill = VisiblePart(tray);
-    const auto dockBounds = BoundsIn(VisiblePart(dock), root);
-    const auto trayBounds = BoundsIn(trayPill, root, PanelBorder(trayPill));
+    std::optional<IntegratedRootGeometry> geometry;
+    if (g_parts.nestedTray) {
+        geometry = MeasureIntegratedRootGeometry(root);
+        if (!geometry) {
+            RECT client{};
+            RECT hostRect{};
+            HWND bridge = GetTaskbarDispatchWindow(g_taskbar);
+            HWND host = bridge ? GetAncestor(bridge, GA_ROOT) : nullptr;
+            GetClientRect(bridge, &client);
+            GetWindowRect(host, &hostRect);
+            Trace(L"corner bounds unavailable: root %s %.1fx%.1f bridge %p "
+                  L"client %ldx%ld host %p rect %ld,%ld-%ld,%ld",
+                  winrt::get_class_name(root).c_str(), root.ActualWidth(),
+                  root.ActualHeight(), bridge, client.right - client.left,
+                  client.bottom - client.top, host, hostRect.left, hostRect.top,
+                  hostRect.right, hostRect.bottom);
+            return std::nullopt;
+        }
+    }
+
+    const double rootWidth = geometry ? geometry->width : root.ActualWidth();
+    const double rootHeight = geometry ? geometry->height : root.ActualHeight();
+    auto dockBackground =
+        g_parts.nestedTray ? g_parts.dockBackground.get() : VisiblePart(dock);
+    auto trayVisual =
+        g_parts.nestedTray ? g_parts.trayVisual.get() : VisiblePart(tray);
+    if (!dockBackground) {
+        dockBackground = DockBackground(dock);
+    }
+    if (!trayVisual) {
+        trayVisual = TrayVisual(tray);
+    }
+    const auto dockBounds =
+        geometry ? BoundsOnIntegratedScreen(dockBackground, root, *geometry)
+                 : BoundsIn(dockBackground, root);
+    const auto trayBounds =
+        geometry ? BoundsOnIntegratedScreen(trayVisual, root, *geometry,
+                                            PanelBorder(trayVisual))
+                 : BoundsIn(trayVisual, root, PanelBorder(trayVisual));
     if (rootWidth <= 0 || rootHeight <= 0 || dockBounds.Width <= 0 ||
         trayBounds.Width <= 0) {
+        HWND bridge = GetTaskbarDispatchWindow(g_taskbar);
+        RECT client{};
+        RECT hostRect{};
+        HWND host = bridge ? GetAncestor(bridge, GA_ROOT) : nullptr;
+        GetClientRect(bridge, &client);
+        GetWindowRect(host, &hostRect);
+        Trace(L"corner bounds unavailable: nested %d root %s %.1fx%.1f host "
+              L"%p client %ldx%ld rect %ld,%ld-%ld,%ld dock %s "
+              L"[%.1f,%.1f %.1fx%.1f] tray %s [%.1f,%.1f %.1fx%.1f]",
+              g_parts.nestedTray, winrt::get_class_name(root).c_str(),
+              rootWidth, rootHeight, host, client.right - client.left,
+              client.bottom - client.top, hostRect.left, hostRect.top,
+              hostRect.right, hostRect.bottom,
+              winrt::get_class_name(dockBackground).c_str(), dockBounds.X,
+              dockBounds.Y, dockBounds.Width, dockBounds.Height,
+              winrt::get_class_name(trayVisual).c_str(), trayBounds.X,
+              trayBounds.Y, trayBounds.Width, trayBounds.Height);
         return std::nullopt;
     }
 
@@ -1285,7 +1537,9 @@ std::optional<CornerPlacement> MeasureCorners(double scale) {
             side = std::max(sideGap, 2.0);
             band = side;
             if (auto start = g_parts.startButton.get()) {
-                const auto bounds = BoundsIn(start, root);
+                const auto bounds =
+                    geometry ? BoundsOnIntegratedScreen(start, root, *geometry)
+                             : BoundsIn(start, root);
                 band = bounds.X + bounds.Width;
             }
         }
@@ -1303,7 +1557,11 @@ std::optional<CornerPlacement> MeasureCorners(double scale) {
             side = std::max(sideGap, 2.0);
             band = side;
             if (auto showDesktop = g_parts.showDesktop.get()) {
-                band = rootWidth - BoundsIn(showDesktop, root).X;
+                const auto bounds =
+                    geometry
+                        ? BoundsOnIntegratedScreen(showDesktop, root, *geometry)
+                        : BoundsIn(showDesktop, root);
+                band = rootWidth - bounds.X;
             }
         }
         placement.side[1] = px(side);
@@ -1311,6 +1569,329 @@ std::optional<CornerPlacement> MeasureCorners(double scale) {
     }
 
     return placement;
+}
+
+struct TaskbarWindowRegion {
+    HWND window = nullptr;
+    HRGN original = nullptr;
+    HRGN applied = nullptr;
+    bool originalCaptured = false;
+    bool hadOriginal = false;
+};
+
+TaskbarWindowRegion g_taskbarWindowRegion;
+
+HRGN CopyRegion(HRGN source) {
+    if (!source) {
+        return nullptr;
+    }
+    HRGN copy = CreateRectRgn(0, 0, 0, 0);
+    if (!copy || CombineRgn(copy, source, source, RGN_OR) == ERROR) {
+        if (copy) {
+            DeleteObject(copy);
+        }
+        return nullptr;
+    }
+    return copy;
+}
+
+void ReleaseTaskbarWindowRegion() {
+    if (g_taskbarWindowRegion.original) {
+        DeleteObject(g_taskbarWindowRegion.original);
+    }
+    if (g_taskbarWindowRegion.applied) {
+        DeleteObject(g_taskbarWindowRegion.applied);
+    }
+    g_taskbarWindowRegion = {};
+}
+
+bool CaptureTaskbarWindowRegion(HWND window) {
+    ReleaseTaskbarWindowRegion();
+    g_taskbarWindowRegion.window = window;
+
+    HRGN original = CreateRectRgn(0, 0, 0, 0);
+    if (!original) {
+        Trace(L"integrated region: couldn't allocate saved window region");
+        return false;
+    }
+    if (GetWindowRgn(window, original) == ERROR) {
+        DeleteObject(original);
+        g_taskbarWindowRegion.originalCaptured = true;
+        Trace(L"integrated region: no previous region on %p", window);
+        return true;
+    }
+
+    g_taskbarWindowRegion.original = original;
+    g_taskbarWindowRegion.hadOriginal = true;
+    g_taskbarWindowRegion.originalCaptured = true;
+    Trace(L"integrated region: saved previous region on %p", window);
+    return true;
+}
+
+void SaveCurrentTaskbarWindowRegion(HWND window) {
+    HRGN current = CreateRectRgn(0, 0, 0, 0);
+    if (!current) {
+        Trace(L"integrated region: couldn't allocate updated saved region");
+        return;
+    }
+
+    const bool hadRegion = GetWindowRgn(window, current) != ERROR;
+    if (g_taskbarWindowRegion.original) {
+        DeleteObject(g_taskbarWindowRegion.original);
+        g_taskbarWindowRegion.original = nullptr;
+    }
+    if (hadRegion) {
+        g_taskbarWindowRegion.original = current;
+        g_taskbarWindowRegion.hadOriginal = true;
+    } else {
+        DeleteObject(current);
+        g_taskbarWindowRegion.hadOriginal = false;
+    }
+    Trace(L"integrated region: refreshed previous region on %p (present %d)",
+          window, hadRegion);
+}
+
+bool WindowHasAppliedRegion() {
+    if (!IsWindow(g_taskbarWindowRegion.window) ||
+        !g_taskbarWindowRegion.applied) {
+        return false;
+    }
+
+    HRGN current = CreateRectRgn(0, 0, 0, 0);
+    if (!current) {
+        return false;
+    }
+    const int result = GetWindowRgn(g_taskbarWindowRegion.window, current);
+    const bool same =
+        result != ERROR && EqualRgn(current, g_taskbarWindowRegion.applied);
+    DeleteObject(current);
+    return same;
+}
+
+void RestoreIntegratedWindowRegion() {
+    if (!g_taskbarWindowRegion.originalCaptured) {
+        return;
+    }
+
+    HWND window = g_taskbarWindowRegion.window;
+    if (WindowHasAppliedRegion()) {
+        HRGN original = g_taskbarWindowRegion.hadOriginal
+                            ? CopyRegion(g_taskbarWindowRegion.original)
+                            : nullptr;
+        if (!g_taskbarWindowRegion.hadOriginal || original) {
+            if (SetWindowRgn(window, original, TRUE)) {
+                Trace(L"integrated region: restored previous region on %p",
+                      window);
+            } else {
+                if (original) {
+                    DeleteObject(original);
+                }
+                Trace(L"integrated region: restore failed on %p (%lu)", window,
+                      GetLastError());
+            }
+        } else {
+            Trace(L"integrated region: couldn't copy previous region on %p",
+                  window);
+        }
+    } else {
+        Trace(L"integrated region: left a newer window region on %p", window);
+    }
+    ReleaseTaskbarWindowRegion();
+}
+
+bool AddRoundedRegion(HRGN region,
+                      RECT const& bounds,
+                      int radius,
+                      const wchar_t* partName) {
+    if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) {
+        Trace(L"integrated region: %s bounds empty [%ld,%ld-%ld,%ld]", partName,
+              bounds.left, bounds.top, bounds.right, bounds.bottom);
+        return false;
+    }
+
+    const int diameter = std::max(radius * 2, 1);
+    HRGN shape = CreateRoundRectRgn(bounds.left, bounds.top, bounds.right,
+                                    bounds.bottom, diameter, diameter);
+    if (!shape) {
+        Trace(L"integrated region: %s shape allocation failed (%lu)", partName,
+              GetLastError());
+        return false;
+    }
+    const bool combined = CombineRgn(region, region, shape, RGN_OR) != ERROR;
+    if (!combined) {
+        Trace(L"integrated region: %s union failed (%lu)", partName,
+              GetLastError());
+    }
+    DeleteObject(shape);
+    return combined;
+}
+
+bool HasIntegratedPresetMarker(FrameworkElement const& dockBackground) {
+    try {
+        return winrt::unbox_value<winrt::hstring>(dockBackground.Tag()) ==
+               L"FloatingDockHelpers.CenteredTray";
+    } catch (...) {
+        return false;
+    }
+}
+
+void UpdateIntegratedWindowRegion() {
+    if (!g_settings.groupedDock || !g_parts.nestedTray) {
+        RestoreIntegratedWindowRegion();
+        return;
+    }
+    if (!IsWindow(g_taskbar) || IsTaskbarHiddenOnScreen(g_taskbar)) {
+        RestoreIntegratedWindowRegion();
+        return;
+    }
+
+    auto root = g_parts.root.get();
+    auto dock = g_parts.dock.get();
+    auto tray = g_parts.tray.get();
+    auto dockBackground = g_parts.dockBackground.get();
+    auto trayVisual = g_parts.trayVisual.get();
+    if (!root || !dock || !tray || !dockBackground || !trayVisual) {
+        Trace(L"integrated region unavailable: root %d dock %d tray %d "
+              L"background %d visual %d",
+              root != nullptr, dock != nullptr, tray != nullptr,
+              dockBackground != nullptr, trayVisual != nullptr);
+        RestoreIntegratedWindowRegion();
+        return;
+    }
+    if (!HasIntegratedPresetMarker(dockBackground)) {
+        RestoreIntegratedWindowRegion();
+        return;
+    }
+
+    std::optional<IntegratedRootGeometry> geometry;
+    try {
+        geometry = MeasureIntegratedRootGeometry(root);
+    } catch (...) {
+    }
+    if (!geometry) {
+        RECT client{};
+        RECT windowRect{};
+        HWND bridge = GetTaskbarDispatchWindow(g_taskbar);
+        HWND window = bridge ? GetAncestor(bridge, GA_ROOT) : nullptr;
+        GetClientRect(bridge, &client);
+        GetWindowRect(window, &windowRect);
+        Trace(L"integrated region unavailable: root %s %.1fx%.1f bridge %p "
+              L"client %ldx%ld window %p rect %ld,%ld-%ld,%ld",
+              winrt::get_class_name(root).c_str(), root.ActualWidth(),
+              root.ActualHeight(), bridge, client.right - client.left,
+              client.bottom - client.top, window, windowRect.left,
+              windowRect.top, windowRect.right, windowRect.bottom);
+        RestoreIntegratedWindowRegion();
+        return;
+    }
+
+    winrt::Windows::Foundation::Rect dockBounds{};
+    winrt::Windows::Foundation::Rect trayBounds{};
+    try {
+        dockBounds = BoundsOnIntegratedScreen(dockBackground, root, *geometry);
+        trayBounds = BoundsOnIntegratedScreen(trayVisual, root, *geometry);
+    } catch (winrt::hresult_error const& error) {
+        Trace(L"integrated region bounds failed: 0x%08X %s",
+              static_cast<unsigned>(error.code()), error.message().c_str());
+        RestoreIntegratedWindowRegion();
+        return;
+    }
+    if (dockBounds.Width <= 0 || dockBounds.Height <= 0 ||
+        trayBounds.Width <= 0 || trayBounds.Height <= 0) {
+        Trace(L"integrated region bounds empty: root %s %.1fx%.1f host %p "
+              L"client %.1fx%.1f dock %s %.1fx%.1f tray %s %.1fx%.1f",
+              winrt::get_class_name(root).c_str(), root.ActualWidth(),
+              root.ActualHeight(), geometry->bridge, geometry->width,
+              geometry->height, winrt::get_class_name(dockBackground).c_str(),
+              dockBounds.Width, dockBounds.Height,
+              winrt::get_class_name(trayVisual).c_str(), trayBounds.Width,
+              trayBounds.Height);
+        RestoreIntegratedWindowRegion();
+        return;
+    }
+
+    HWND window = geometry->window;
+    if (g_taskbarWindowRegion.window != window ||
+        !g_taskbarWindowRegion.originalCaptured) {
+        RestoreIntegratedWindowRegion();
+        if (!CaptureTaskbarWindowRegion(window)) {
+            return;
+        }
+    }
+
+    const int baseX = geometry->bridgeOrigin.x - geometry->windowRect.left;
+    const int baseY = geometry->bridgeOrigin.y - geometry->windowRect.top;
+    auto screenRect = [&](winrt::Windows::Foundation::Rect const& bounds) {
+        const int left =
+            baseX + static_cast<int>(std::lround(bounds.X * geometry->scale));
+        const int top =
+            baseY + static_cast<int>(std::lround(bounds.Y * geometry->scale));
+        const int right =
+            left +
+            static_cast<int>(std::lround(bounds.Width * geometry->scale));
+        const int bottom =
+            top +
+            static_cast<int>(std::lround(bounds.Height * geometry->scale));
+        return RECT{left, top, right, bottom};
+    };
+
+    HRGN region = CreateRectRgn(0, 0, 0, 0);
+    if (!region) {
+        Trace(L"integrated region allocation failed (%lu)", GetLastError());
+        RestoreIntegratedWindowRegion();
+        return;
+    }
+    const RECT dockRect = screenRect(dockBounds);
+    const RECT trayRect = screenRect(trayBounds);
+    if (!AddRoundedRegion(
+            region, dockRect,
+            static_cast<int>(
+                std::lround(kIntegratedDockCornerRadiusDip * geometry->scale)),
+            L"dock") ||
+        !AddRoundedRegion(
+            region, trayRect,
+            static_cast<int>(
+                std::lround(kIntegratedTrayCornerRadiusDip * geometry->scale)),
+            L"tray")) {
+        DeleteObject(region);
+        Trace(
+            L"integrated region skipped: could not measure both visible parts");
+        RestoreIntegratedWindowRegion();
+        return;
+    }
+
+    if (WindowHasAppliedRegion()) {
+        DeleteObject(region);
+        return;
+    }
+    if (g_taskbarWindowRegion.applied) {
+        SaveCurrentTaskbarWindowRegion(window);
+    }
+
+    HRGN applied = CopyRegion(region);
+    if (!applied) {
+        DeleteObject(region);
+        Trace(L"integrated region copy failed (%lu)", GetLastError());
+        return;
+    }
+    if (!SetWindowRgn(window, region, TRUE)) {
+        DeleteObject(region);
+        DeleteObject(applied);
+        Trace(L"integrated region set failed on %p (%lu)", window,
+              GetLastError());
+        return;
+    }
+
+    if (g_taskbarWindowRegion.applied) {
+        DeleteObject(g_taskbarWindowRegion.applied);
+    }
+    g_taskbarWindowRegion.applied = applied;
+    Trace(L"integrated region set on %p: dock [%ld,%ld-%ld,%ld], tray "
+          L"[%ld,%ld-%ld,%ld], root %.1fx%.1f offset %.1f,%.1f DPI scale %.2f",
+          window, dockRect.left, dockRect.top, dockRect.right, dockRect.bottom,
+          trayRect.left, trayRect.top, trayRect.right, trayRect.bottom,
+          root.ActualWidth(), root.ActualHeight(), geometry->offsetX,
+          geometry->offsetY, geometry->scale);
 }
 
 // Places the targets for the shown taskbar; cheap when nothing moved.
@@ -2330,6 +2911,37 @@ void StopQuickSettingsWatch() {
     g_quickSettingsChecksLeft = 0;
 }
 
+std::optional<double> QuickSettingsTrayShiftDip() {
+    if (!g_parts.nestedTray) {
+        return g_trayShiftDip;
+    }
+
+    auto root = g_parts.root.get();
+    auto trayVisual = g_parts.trayVisual.get();
+    if (!root || !trayVisual) {
+        return std::nullopt;
+    }
+    try {
+        auto geometry = MeasureIntegratedRootGeometry(root);
+        if (!geometry) {
+            return std::nullopt;
+        }
+        const auto trayBounds = BoundsOnIntegratedScreen(
+            trayVisual, root, *geometry, PanelBorder(trayVisual));
+        if (trayBounds.Width <= 0) {
+            return std::nullopt;
+        }
+
+        // The flyout is normally right-aligned to the work area. Its right
+        // edge follows the measured tray edge in the integrated layout.
+        return trayBounds.X + trayBounds.Width - geometry->width;
+    } catch (winrt::hresult_error const& error) {
+        Trace(L"quick settings tray bounds failed: 0x%08X %s",
+              static_cast<unsigned>(error.code()), error.message().c_str());
+        return std::nullopt;
+    }
+}
+
 void PlaceQuickSettings(HWND hWnd) {
     if (!g_settings.groupedDock) {
         return;
@@ -2343,20 +2955,28 @@ void PlaceQuickSettings(HWND hWnd) {
         return;
     }
 
+    const auto trayShiftDip = QuickSettingsTrayShiftDip();
+    if (!trayShiftDip) {
+        Trace(L"quick settings placement skipped: tray position unavailable");
+        return;
+    }
+
     // Windows' own position is against the work area's right edge; move it
-    // by the tray's shift from there.
+    // by the measured tray shift in the integrated layout, or the helper's
+    // existing sibling translation on older builds.
     const double scale = GetDpiForWindow(taskbar) / 96.0;
     const int width = rect.right - rect.left;
     const int left = monitorInfo.rcWork.right - width +
-                     static_cast<int>(std::lround(g_trayShiftDip * scale));
+                     static_cast<int>(std::lround(*trayShiftDip * scale));
     if (rect.left == left) {
         return;
     }
 
     SetWindowPos(hWnd, nullptr, left, rect.top, 0, 0,
                  SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-    Trace(L"quick settings moved: x %ld -> %d (tray shift %.1f DIP)", rect.left,
-          left, g_trayShiftDip);
+    Trace(L"quick settings moved: x %ld -> %d (tray shift %.1f DIP%s)",
+          rect.left, left, *trayShiftDip,
+          g_parts.nestedTray ? L", measured" : L"");
 }
 
 // Windows may still place the window while its entrance animation starts;
@@ -2580,12 +3200,14 @@ void CALLBACK PollTimerProc(HWND, UINT, UINT_PTR, DWORD) {
     }
     if (IsTaskbarHiddenOnScreen(taskbar)) {
         HideCornerTargets();
+        RestoreIntegratedWindowRegion();
         return;
     }
     if (g_hiding) {
         return;
     }
     UpdateGroupedLayout(true);
+    UpdateIntegratedWindowRegion();
     SyncCornerTargets(taskbar);
 }
 
@@ -2638,6 +3260,7 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
     } else {
         // The targets go away before a hide starts moving the content.
         HideCornerTargets();
+        RestoreIntegratedWindowRegion();
     }
 
     // A reveal can arrive while the motion mod's hide is still committing
@@ -2647,6 +3270,7 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
     g_hiding = false;
 
     if (show && !IsTaskbarHiddenOnScreen(hWnd)) {
+        UpdateIntegratedWindowRegion();
         SyncCornerTargets(hWnd);
     }
 }
@@ -2719,6 +3343,7 @@ void WINAPI StartOnUiThread(PVOID parameter) {
     StartTaskbarWatch(taskbar);
     if (!IsTaskbarHiddenOnScreen(taskbar)) {
         UpdateGroupedLayout(true);
+        UpdateIntegratedWindowRegion();
         SyncCornerTargets(taskbar);
     } else if (g_settings.groupedDock) {
         // Placed now so the first reveal is right; the region follows once
@@ -2734,6 +3359,7 @@ void WINAPI CleanupOnUiThread(PVOID) {
         KillTimer(nullptr, g_pollTimer);
         g_pollTimer = 0;
     }
+    RestoreIntegratedWindowRegion();
     DestroyCornerTargets();
     StopPanelCoordinator();
     StopFlyoutPlacement();
