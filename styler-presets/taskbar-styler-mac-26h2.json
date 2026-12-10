@@ -17,5 +17,7 @@
   "controlStyles[2].styles[0]": "CornerRadius=10",
   "controlStyles[2].styles[1]": "Tag=FloatingDockHelpers.CenteredTray",
   "controlStyles[3].target": "SystemTray.Stack#ShowDesktopStack",
-  "controlStyles[3].styles[0]": "Margin=0,-4,-3,-4"
+  "controlStyles[3].styles[0]": "Margin=0,-4,-3,-4",
+  "controlStyles[4].target": "SearchUx.SearchUI.SearchIconButton",
+  "controlStyles[4].styles[0]": "Margin=0,4,0,12"
 }
