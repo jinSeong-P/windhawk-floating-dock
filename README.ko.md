@@ -54,7 +54,8 @@ OLED 화면의 번인 걱정도 덜 수 있습니다.
 ## 시작하기 전에
 
 - 작업 표시줄이 화면 **아래쪽**에 있는 **Windows 11**.
-  25H2(빌드 26200), 배율 175%, Windhawk 1.7.3에서 테스트했습니다.
+  25H2(빌드 26200), 배율 175%와 26H2(빌드 26300), 배율 100%에서
+  Windhawk 1.7.3으로 테스트했습니다.
 - **[Windhawk](https://windhawk.net)**: *모드*라는 작은 확장 기능으로 Windows
   프로그램을 꾸미는 무료 도구입니다.
 - 이 프로젝트의 두 모드는 Windhawk 카탈로그에 없습니다. 아래 4단계처럼 소스 코드를
@@ -77,7 +78,7 @@ OLED 화면의 번인 걱정도 덜 수 있습니다.
 
    | 모드 | 프리셋 파일 |
    | --- | --- |
-   | Windows 11 Taskbar Styler | mac은 [`taskbar-styler-mac.json`](styler-presets/taskbar-styler-mac.json), left는 [`taskbar-styler-left.json`](styler-presets/taskbar-styler-left.json) |
+   | Windows 11 Taskbar Styler | mac은 [`taskbar-styler-mac.json`](styler-presets/taskbar-styler-mac.json), Windows 11 26H2에서 mac은 [`taskbar-styler-mac-26h2.json`](styler-presets/taskbar-styler-mac-26h2.json)(Taskbar Styler 1.11.2), left는 [`taskbar-styler-left.json`](styler-presets/taskbar-styler-left.json) |
    | Taskbar height and icon size | [`taskbar-icon-size.json`](styler-presets/taskbar-icon-size.json) (작업 표시줄 72 px, 아이콘 28 px. 독 여백이 이 높이에 맞춰져 있습니다) |
 
    **주의: 저장하면 그 모드의 설정 전체가 바뀝니다.** 지금 설정을 보관하려면
@@ -92,7 +93,8 @@ OLED 화면의 번인 걱정도 덜 수 있습니다.
       차례로 누릅니다.
 5. **배치를 맞춥니다.** *Floating Dock Helpers* 설정에서 *Tray next to the dock*을
    mac이면 **켜고**, left면 **끕니다**. Windows 작업 표시줄 맞춤은 자동으로
-   따라 바뀝니다.
+   따라 바뀝니다. 26H2의 mac 배치에서는 통합 트레이용 프리셋과 업데이트된
+   Floating Dock Helpers를 함께 적용합니다.
 6. **자동 숨김을 켭니다.** Windows 설정의 **개인 설정 > 작업 표시줄 >
    작업 표시줄 동작**에서 **작업 표시줄 자동 숨기기**를 켭니다.
 

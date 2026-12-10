@@ -57,7 +57,8 @@ The project has three parts. You need all three for the floating dock.
 ## Before you start
 
 - **Windows 11** with the taskbar at the **bottom** of the screen.
-  Tested on 25H2 (build 26200) at 175% scaling with Windhawk 1.7.3.
+  Tested on 25H2 (build 26200) at 175% scaling and 26H2 (build 26300) at 100%
+  scaling with Windhawk 1.7.3.
 - **[Windhawk](https://windhawk.net)**, a free tool that customizes Windows
   programs with small add-ons called *mods*.
 - The two mods of this project are not in Windhawk's catalog. You add them as
@@ -83,7 +84,7 @@ The project has three parts. You need all three for the floating dock.
 
    | Mod | Preset file |
    | --- | --- |
-   | Windows 11 Taskbar Styler | [`taskbar-styler-mac.json`](styler-presets/taskbar-styler-mac.json) for mac, or [`taskbar-styler-left.json`](styler-presets/taskbar-styler-left.json) for left |
+   | Windows 11 Taskbar Styler | [`taskbar-styler-mac.json`](styler-presets/taskbar-styler-mac.json) for mac, [`taskbar-styler-mac-26h2.json`](styler-presets/taskbar-styler-mac-26h2.json) for mac on Windows 11 26H2 (Taskbar Styler 1.11.2), or [`taskbar-styler-left.json`](styler-presets/taskbar-styler-left.json) for left |
    | Taskbar height and icon size | [`taskbar-icon-size.json`](styler-presets/taskbar-icon-size.json) (72 px taskbar, 28 px icons; the dock spacing is tuned for this height) |
 
    **Caution: Save replaces all of that mod's settings.** To keep your
@@ -97,7 +98,8 @@ The project has three parts. You need all three for the floating dock.
    4. Click **Compile Mod**, then **Exit Editing Mode**.
 5. **Match the layout.** Open *Floating Dock Helpers* settings and turn
    *Tray next to the dock* **on** for mac or **off** for left.
-   The Windows taskbar alignment follows automatically.
+   The Windows taskbar alignment follows automatically. On 26H2, use the mac
+   preset for the integrated tray and the updated Floating Dock Helpers together.
 6. **Turn on auto-hide.** In Windows Settings, go to **Personalization >
    Taskbar > Taskbar behaviors** and turn on
    **Automatically hide the taskbar**.
