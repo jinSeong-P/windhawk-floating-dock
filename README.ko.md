@@ -77,7 +77,7 @@ OLED 화면의 번인 걱정도 덜 수 있습니다.
 
    | 모드 | 프리셋 파일 |
    | --- | --- |
-   | Windows 11 Taskbar Styler | mac은 [`taskbar-styler-mac.json`](styler-presets/taskbar-styler-mac.json), left는 [`taskbar-styler-left.json`](styler-presets/taskbar-styler-left.json) |
+   | Windows 11 Taskbar Styler | mac은 [`taskbar-styler-mac.json`](styler-presets/taskbar-styler-mac.json), Windows 11 26H2에서 mac은 [`taskbar-styler-mac-26h2.json`](styler-presets/taskbar-styler-mac-26h2.json)(Taskbar Styler 1.11.2), left는 [`taskbar-styler-left.json`](styler-presets/taskbar-styler-left.json) |
    | Taskbar height and icon size | [`taskbar-icon-size.json`](styler-presets/taskbar-icon-size.json) (작업 표시줄 72 px, 아이콘 28 px. 독 여백이 이 높이에 맞춰져 있습니다) |
 
    **주의: 저장하면 그 모드의 설정 전체가 바뀝니다.** 지금 설정을 보관하려면

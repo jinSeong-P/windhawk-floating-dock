@@ -83,7 +83,7 @@ The project has three parts. You need all three for the floating dock.
 
    | Mod | Preset file |
    | --- | --- |
-   | Windows 11 Taskbar Styler | [`taskbar-styler-mac.json`](styler-presets/taskbar-styler-mac.json) for mac, or [`taskbar-styler-left.json`](styler-presets/taskbar-styler-left.json) for left |
+   | Windows 11 Taskbar Styler | [`taskbar-styler-mac.json`](styler-presets/taskbar-styler-mac.json) for mac, [`taskbar-styler-mac-26h2.json`](styler-presets/taskbar-styler-mac-26h2.json) for mac on Windows 11 26H2 (Taskbar Styler 1.11.2), or [`taskbar-styler-left.json`](styler-presets/taskbar-styler-left.json) for left |
    | Taskbar height and icon size | [`taskbar-icon-size.json`](styler-presets/taskbar-icon-size.json) (72 px taskbar, 28 px icons; the dock spacing is tuned for this height) |
 
    **Caution: Save replaces all of that mod's settings.** To keep your
