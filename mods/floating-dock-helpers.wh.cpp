@@ -36,7 +36,13 @@ repository, together with the *Taskbar Auto-Hide Motion* mod.
   while there is a gap below the dock.
 - **Quick Settings follows the tray.** Windows opens Quick Settings (network,
   sound, battery) against the right edge of the screen. With the tray moved
-  next to the dock, it is moved above the tray as it opens.
+  next to the dock, its first native placement is anchored over the measured button.
+- **Hidden icons and language picker.** Hidden icons are centered above the
+  measured chevron. Mouse-opened language selection receives its native button anchor.
+
+Public user32 placement hooks run in Explorer and ShellHost. Geometry is shared
+through an atomic PE section. Optional InputSwitch hooks retain native behavior
+when their symbols are unavailable.
 
 ## Compatibility
 
@@ -112,6 +118,280 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/base.h>
+
+/*
+Reference: Taskbar multi-tray, by EDM115 and contributors
+https://github.com/ramensoftware/windhawk-mods/blob/main/mods/taskbar-multi-tray.wh.cpp
+The public placement API approach and optional InputSwitch hook signature in
+Floating Dock Helpers local patch are adapted from this MIT-licensed source.
+
+MIT License
+
+Copyright (c) EDM115 and contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+// First-placement support. Public user32 API signatures follow the SDK.
+// InputSwitch's optional symbol/signature is from taskbar-multi-tray 1.4.0.
+// No private structure offsets or monitor-size constants are introduced.
+namespace DockFlyout {
+// One writer (Explorer UI thread), readers in Explorer and ShellHost.
+// Atomic payload fields avoid C++ data races during a seqlock retry.
+asm(".section .fdshare,\"dws\"\n");
+struct Shared {
+    std::atomic<LONG> sequence{0};
+    std::atomic<LONG> value[16]{};
+};
+__attribute__((section(".fdshare"))) Shared shared{};
+static_assert(std::atomic<LONG>::is_always_lock_free);
+struct Snapshot {
+    DWORD pid{};
+    HWND taskbar{};
+    RECT rect[3]{}; // ControlCenterButton, ChevronIconView, language button
+};
+std::atomic<bool> stopping{false};
+decltype(&SetWindowPos) setPosOriginal{};
+decltype(&DeferWindowPos) deferPosOriginal{};
+decltype(&MoveWindow) moveOriginal{};
+decltype(&SetWindowPlacement) placementOriginal{};
+decltype(&ShowWindow) showOriginal{};
+using Language_t = HRESULT(WINAPI*)(void*, const void*, const RECT*, int,
+                                    bool, DWORD, int);
+Language_t languageOriginal{};
+HMODULE languageModule{};
+using LanguageClick_t = HRESULT(WINAPI*)(void*,void*);
+LanguageClick_t languageClickOriginal{};
+bool (*captureLanguage)(RECT*){};
+std::mutex languageMutex;
+RECT clickedLanguageRect{};
+DWORD clickedLanguageTick{};
+std::atomic<bool> languageModelSeen{false};
+HRESULT WINAPI LanguageClick(void* model,void* args) {
+    RECT rect{};
+    bool measured=!stopping.load() && captureLanguage && captureLanguage(&rect);
+    {
+        std::lock_guard guard(languageMutex);
+        clickedLanguageRect=rect;
+        clickedLanguageTick=measured ? GetTickCount() : 0;
+    }
+    Wh_Log(L"language native click measured=%d rect=(%ld,%ld,%ld,%ld)",
+        measured,rect.left,rect.top,rect.right,rect.bottom);
+    return languageClickOriginal(model,args);
+}
+void HookLanguageModel() {
+    HMODULE module=GetModuleHandleW(L"SystemTray.dll");
+    if (!module || languageModelSeen.exchange(true)) return;
+    WindhawkUtils::SYMBOL_HOOK hooks[] = {
+        {{LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::SystemTray::implementation::LanguageSystemTrayIconDataModel,struct winrt::SystemTray::IIconDataModel>::OnIconClicked(void *))"}, &languageClickOriginal, LanguageClick, true},
+    };
+    WindhawkUtils::HookSymbols(module,hooks,ARRAYSIZE(hooks));
+    Wh_Log(L"language native click hook available=%d",languageClickOriginal!=nullptr);
+}
+
+
+void Publish(HWND taskbar, const RECT (&rect)[3]) {
+    shared.sequence.fetch_add(1);
+    shared.value[0].store(static_cast<LONG>(GetCurrentProcessId()));
+    shared.value[1].store(static_cast<LONG>(reinterpret_cast<LONG_PTR>(taskbar)));
+    for (int i=0; i<3; ++i) {
+        const LONG v[] = {rect[i].left, rect[i].top, rect[i].right, rect[i].bottom};
+        for (int j=0; j<4; ++j) shared.value[2+i*4+j].store(v[j]);
+    }
+    shared.sequence.fetch_add(1);
+}
+void Clear() {
+    RECT empty[3]{};
+    Publish(nullptr, empty);
+}
+bool Read(Snapshot& out) {
+    if (stopping.load()) return false;
+    LONG v[14]{};
+    bool stable=false;
+    for (int attempt=0; attempt<8; ++attempt) {
+        LONG seq=shared.sequence.load();
+        if (seq&1) continue;
+        for (int i=0; i<14; ++i) v[i]=shared.value[i].load();
+        if (seq==shared.sequence.load()) { stable=true; break; }
+    }
+    if (!stable || !v[0] || !v[1]) return false;
+    out.pid=static_cast<DWORD>(v[0]);
+    // USER handles are 32-bit values even in a 64-bit process.
+    out.taskbar=reinterpret_cast<HWND>(static_cast<LONG_PTR>(v[1]));
+    DWORD pid=0;
+    GetWindowThreadProcessId(out.taskbar, &pid);
+    if (pid!=out.pid || FindWindowW(L"Shell_TrayWnd", nullptr)!=out.taskbar)
+        return false;
+    for (int i=0; i<3; ++i)
+        out.rect[i]={v[2+i*4], v[3+i*4], v[4+i*4], v[5+i*4]};
+    return true;
+}
+int Kind(HWND window) {
+    if (stopping.load()) return -1;
+    wchar_t cls[64]{};
+    if (!GetClassNameW(window, cls, ARRAYSIZE(cls))) return -1;
+    int kind=!wcscmp(cls,L"ControlCenterWindow") ? 0 :
+        !wcscmp(cls,L"TopLevelWindowForOverflowXamlIsland") ? 1 : -1;
+    DWORD pid=0;
+    GetWindowThreadProcessId(window,&pid);
+    return pid==GetCurrentProcessId() && !(GetWindowLongPtrW(window,GWL_STYLE)&WS_CHILD)
+        ? kind : -1;
+}
+bool Fit(HWND window, RECT& requested) {
+    int kind=Kind(window);
+    if (kind<0) return false;
+    Snapshot snap;
+    if (!Read(snap)) return false;
+    RECT button=snap.rect[kind];
+    if (IsRectEmpty(&button)) return false;
+    MONITORINFO info{sizeof(info)};
+    HMONITOR monitor=MonitorFromWindow(snap.taskbar,MONITOR_DEFAULTTONULL);
+    if (!monitor || monitor!=MonitorFromRect(&button,MONITOR_DEFAULTTONULL) ||
+        !GetMonitorInfoW(monitor,&info)) return false;
+    LONG width=requested.right-requested.left;
+    LONG height=requested.bottom-requested.top;
+    if (width<=0 || height<=0) return false;
+    RECT before=requested;
+    LONG left=button.left+(button.right-button.left)/2-width/2;
+    left=std::clamp(left,info.rcWork.left,std::max(info.rcWork.left,info.rcWork.right-width));
+    requested.left=left;
+    requested.right=left+width;
+    if (kind==1) {
+        // Recompute from the real button on every native resize; no cumulative offset.
+        UINT dpi=GetDpiForWindow(snap.taskbar);
+        LONG top=button.top-height-MulDiv(8,dpi ? dpi : 96,96);
+        top=std::clamp(top,info.rcWork.top,std::max(info.rcWork.top,info.rcWork.bottom-height));
+        requested.top=top;
+        requested.bottom=top+height;
+    }
+    // ControlCenterWindow can be a full-height host. Preserve its native Y/size.
+    if (!EqualRect(&before,&requested)) {
+        Wh_Log(L"first-placement kind=%d (%ld,%ld,%ld,%ld) -> (%ld,%ld,%ld,%ld)",
+            kind,before.left,before.top,before.right,before.bottom,
+            requested.left,requested.top,requested.right,requested.bottom);
+        return true;
+    }
+    return false;
+}
+void FitArgs(HWND window,int& x,int& y,int& cx,int& cy,UINT& flags) {
+    if ((flags&SWP_HIDEWINDOW) || Kind(window)<0) return;
+    if ((flags&(SWP_NOMOVE|SWP_NOSIZE))==(SWP_NOMOVE|SWP_NOSIZE) &&
+        !(flags&SWP_SHOWWINDOW)) return;
+    RECT current{};
+    if (!GetWindowRect(window,&current)) return;
+    LONG width=(flags&SWP_NOSIZE) ? current.right-current.left : cx;
+    LONG height=(flags&SWP_NOSIZE) ? current.bottom-current.top : cy;
+    LONG left=(flags&SWP_NOMOVE) ? current.left : x;
+    LONG top=(flags&SWP_NOMOVE) ? current.top : y;
+    RECT r{left,top,left+width,top+height};
+    if (Fit(window,r)) {
+        x=r.left; y=r.top; flags&=~SWP_NOMOVE;
+    }
+}
+BOOL WINAPI SetPos(HWND w,HWND after,int x,int y,int cx,int cy,UINT flags) {
+    FitArgs(w,x,y,cx,cy,flags);
+    return setPosOriginal(w,after,x,y,cx,cy,flags);
+}
+HDWP WINAPI DeferPos(HDWP batch,HWND w,HWND after,int x,int y,int cx,int cy,UINT flags) {
+    FitArgs(w,x,y,cx,cy,flags);
+    return deferPosOriginal(batch,w,after,x,y,cx,cy,flags);
+}
+BOOL WINAPI Move(HWND w,int x,int y,int cx,int cy,BOOL repaint) {
+    RECT r{x,y,x+cx,y+cy};
+    if (Fit(w,r)) { x=r.left; y=r.top; }
+    return moveOriginal(w,x,y,cx,cy,repaint);
+}
+BOOL WINAPI Placement(HWND w,const WINDOWPLACEMENT* input) {
+    if (!input || input->length!=sizeof(WINDOWPLACEMENT) ||
+        input->showCmd==SW_HIDE || Kind(w)<0) return placementOriginal(w,input);
+    WINDOWPLACEMENT copy=*input;
+    RECT r=copy.rcNormalPosition;
+    bool workspace=!(GetWindowLongPtrW(w,GWL_EXSTYLE)&WS_EX_TOOLWINDOW);
+    MONITORINFO source{sizeof(source)};
+    if (workspace) {
+        if (!GetMonitorInfoW(MonitorFromRect(&r,MONITOR_DEFAULTTONEAREST),&source))
+            return placementOriginal(w,input);
+        OffsetRect(&r,source.rcWork.left-source.rcMonitor.left,source.rcWork.top-source.rcMonitor.top);
+    }
+    if (!Fit(w,r)) return placementOriginal(w,input);
+    if (workspace) {
+        MONITORINFO target{sizeof(target)};
+        if (!GetMonitorInfoW(MonitorFromRect(&r,MONITOR_DEFAULTTONEAREST),&target))
+            return placementOriginal(w,input);
+        OffsetRect(&r,target.rcMonitor.left-target.rcWork.left,target.rcMonitor.top-target.rcWork.top);
+    }
+    copy.rcNormalPosition=r;
+    return placementOriginal(w,&copy);
+}
+BOOL WINAPI Show(HWND w,int command) {
+    if (command!=SW_HIDE && !IsWindowVisible(w) && Kind(w)>=0) {
+        RECT r{};
+        if (GetWindowRect(w,&r) && Fit(w,r))
+            setPosOriginal(w,nullptr,r.left,r.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+    }
+    return showOriginal(w,command);
+}
+HRESULT WINAPI Language(void* handler,const void* hotkey,const RECT* anchor,
+                        int placement,bool shellShow,DWORD flags,int mode) {
+    RECT icon{};
+    bool captured=false;
+    if (!stopping.load() && shellShow && !hotkey) {
+        std::lock_guard guard(languageMutex);
+        captured=clickedLanguageTick &&
+            static_cast<DWORD>(GetTickCount()-clickedLanguageTick)<3000 &&
+            !IsRectEmpty(&clickedLanguageRect);
+        if (captured) {
+            icon=clickedLanguageRect;
+            clickedLanguageTick=0;
+        }
+    }
+    Wh_Log(L"InputSwitch request shell=%d hotkey=%d anchor=%d placement=%d mode=%d captured=%d",
+        shellShow,hotkey!=nullptr,anchor!=nullptr,placement,mode,captured);
+    // A verified LanguageSystemTrayIconDataModel click supplies the context.
+    // Build-specific mode/placement values and an existing stale anchor no
+    // longer prevent the correction. Preserve native enum values verbatim.
+    if (captured) {
+        anchor=&icon;
+        Wh_Log(L"InputSwitch anchor=(%ld,%ld,%ld,%ld)",icon.left,icon.top,icon.right,icon.bottom);
+    }
+    return languageOriginal(handler,hotkey,anchor,placement,shellShow,flags,mode);
+}
+bool Init() {
+    stopping.store(false);
+    return WindhawkUtils::SetFunctionHook(SetWindowPos,SetPos,&setPosOriginal) &&
+        WindhawkUtils::SetFunctionHook(DeferWindowPos,DeferPos,&deferPosOriginal) &&
+        WindhawkUtils::SetFunctionHook(MoveWindow,Move,&moveOriginal) &&
+        WindhawkUtils::SetFunctionHook(SetWindowPlacement,Placement,&placementOriginal) &&
+        WindhawkUtils::SetFunctionHook(ShowWindow,Show,&showOriginal);
+}
+void HookLanguage() {
+    HMODULE module=LoadLibraryExW(L"InputSwitch.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) { Wh_Log(L"InputSwitch module unavailable; language anchor disabled"); return; }
+    languageModule=module;
+    WindhawkUtils::SYMBOL_HOOK hooks[] = {
+        {{LR"(public: long __cdecl CTsfHandler::HookupModalAndShow(struct HOTKEY_INFO const *,struct tagRECT const *,enum __MIDL___MIDL_itf_inputswitchserver_0000_0000_0006,bool,unsigned long,enum __MIDL___MIDL_itf_inputswitchserver_0000_0000_0005))"}, &languageOriginal, Language, true},
+    };
+    WindhawkUtils::HookSymbols(module,hooks,ARRAYSIZE(hooks));
+    Wh_Log(L"InputSwitch anchor hook available=%d",languageOriginal!=nullptr);
+    // Released in Wh_ModUninit, after Windhawk has removed the hooks.
+}
+} // namespace DockFlyout
 
 // Narrow ShellHost-side support for Escape on Quick Settings advanced pages.
 // Initialized only in ShellHost.exe; late-loaded ControlCenter hooks are
@@ -1441,6 +1721,100 @@ BoundsOnIntegratedScreen(FrameworkElement const& element,
     return bounds;
 }
 
+
+// UI-thread-only live XAML geometry. Cached weak references are rebuilt when
+// the root changes; failure to resolve an element publishes an empty rectangle.
+winrt::weak_ref<FrameworkElement> g_anchorRoot;
+winrt::weak_ref<FrameworkElement> g_anchorButtons[3];
+void PublishFlyoutAnchors() {
+    if (!g_settings.groupedDock || g_unloading.load()) { DockFlyout::Clear(); return; }
+    auto root=g_parts.root.get();
+    if (!root) { DockFlyout::Clear(); return; }
+    try {
+        bool rebuild=root!=g_anchorRoot.get();
+        if (rebuild) {
+            g_anchorRoot=winrt::make_weak(root);
+            for (auto& button:g_anchorButtons) button={};
+        }
+        RECT rects[3]{};
+        for (int i=0;i<3;++i) {
+            auto button=g_anchorButtons[i].get();
+            if (!button || button.XamlRoot()!=root.XamlRoot()) {
+                button=FindDescendant(root,[i](FrameworkElement const& e) {
+                    auto cls=winrt::get_class_name(e);
+                    return i==0 ? e.Name()==L"ControlCenterButton" :
+                        i==1 ? cls==L"SystemTray.ChevronIconView" :
+                        (cls==L"SystemTray.IconView" && e.DataContext() &&
+                         winrt::get_class_name(e.DataContext())==
+                            L"SystemTray.LanguageSystemTrayIconDataModel");
+                },kTaskbarPartSearchDepth);
+                if (button) g_anchorButtons[i]=winrt::make_weak(button);
+            }
+            if (!button || button.Visibility()!=Visibility::Visible ||
+                button.ActualWidth()<=0 || button.ActualHeight()<=0) continue;
+            auto bounds=BoundsIn(button,root);
+            POINT origin{};
+            double scale=GetDpiForWindow(g_taskbar)/96.0;
+            if (g_parts.nestedTray) {
+                auto geometry=MeasureIntegratedRootGeometry(root);
+                if (!geometry) continue;
+                bounds=BoundsOnIntegratedScreen(button,root,*geometry);
+                origin=geometry->bridgeOrigin;
+                scale=geometry->scale;
+            } else {
+                HWND bridge=GetTaskbarDispatchWindow(g_taskbar);
+                if (!bridge || !ClientToScreen(bridge,&origin)) continue;
+                scale=GetDpiForWindow(bridge)/96.0;
+            }
+            rects[i]={origin.x+static_cast<LONG>(std::lround(bounds.X*scale)),
+                origin.y+static_cast<LONG>(std::lround(bounds.Y*scale)),
+                origin.x+static_cast<LONG>(std::lround((bounds.X+bounds.Width)*scale)),
+                origin.y+static_cast<LONG>(std::lround((bounds.Y+bounds.Height)*scale))};
+        }
+        DockFlyout::Publish(g_taskbar,rects);
+    } catch (...) { DockFlyout::Clear(); }
+}
+
+
+// Called only from the verified language model's OnIconClicked on the UI
+// thread. The model identity establishes which button is being invoked;
+// hit testing measures its actual IconView without relying on DataContext.
+bool CaptureLanguageAnchor(RECT* result) {
+    if (!result || !OnTaskbarUiThread(g_taskbar)) return false;
+    auto root=g_parts.root.get();
+    POINT cursor{};
+    if (!root || !GetCursorPos(&cursor) || !g_settings.groupedDock) return false;
+    try {
+        POINT origin{};
+        double scale{};
+        std::optional<IntegratedRootGeometry> geometry;
+        if (g_parts.nestedTray) {
+            geometry=MeasureIntegratedRootGeometry(root);
+            if (!geometry) return false;
+            origin=geometry->bridgeOrigin;
+            scale=geometry->scale;
+        } else {
+            HWND bridge=GetTaskbarDispatchWindow(g_taskbar);
+            if (!bridge || !ClientToScreen(bridge,&origin)) return false;
+            scale=GetDpiForWindow(bridge)/96.0;
+        }
+        auto found=FindDescendant(root,[&](FrameworkElement const& e) {
+            if (winrt::get_class_name(e)!=L"SystemTray.IconView" ||
+                e.Visibility()!=Visibility::Visible) return false;
+            auto bounds=geometry ? BoundsOnIntegratedScreen(e,root,*geometry) : BoundsIn(e,root);
+            if (bounds.Width<=0 || bounds.Height<=0) return false;
+            RECT rect{origin.x+static_cast<LONG>(std::lround(bounds.X*scale)),
+                origin.y+static_cast<LONG>(std::lround(bounds.Y*scale)),
+                origin.x+static_cast<LONG>(std::lround((bounds.X+bounds.Width)*scale)),
+                origin.y+static_cast<LONG>(std::lround((bounds.Y+bounds.Height)*scale))};
+            if (!PtInRect(&rect,cursor)) return false;
+            *result=rect;
+            return true;
+        },kTaskbarPartSearchDepth);
+        return found!=nullptr;
+    } catch (...) { return false; }
+}
+
 // The corner sizes in DIPs, measured from the parts.
 std::optional<CornerPlacement> MeasureCorners(double scale) {
     auto root = g_parts.root.get();
@@ -1969,16 +2343,11 @@ void SyncCornerTargets(HWND taskbar) {
 }
 
 // -----------------------------------------------------------------------------
-// Quick Settings placement.
-// Windows opens Quick Settings (ShellHost's ControlCenterWindow) against the
-// right edge of the work area, where the tray normally is. With the tray moved
-// next to the dock, the window is moved by the same distance as it appears, so
-// the flyout opens above the tray again.
+// Flyout visibility coordination. First placement is handled by DockFlyout.
+// SHOW/HIDE events here only coordinate panel lifetime; they do not move windows.
 // -----------------------------------------------------------------------------
 
 constexpr wchar_t kQuickSettingsClass[] = L"ControlCenterWindow";
-constexpr int kQuickSettingsChecks = 12;
-constexpr UINT kQuickSettingsCheckMs = 25;
 constexpr wchar_t kQuickSettingsHoldProperty[] =
     L"FloatingDock.QuickSettingsHoldOpen";
 
@@ -1993,9 +2362,6 @@ bool g_panelCoordinatorStarted = false;
 void SyncPanelTimer();
 void StartFlyoutPlacement();
 void StopFlyoutPlacement();
-HWND g_quickSettings = nullptr;
-UINT_PTR g_quickSettingsTimer = 0;
-int g_quickSettingsChecksLeft = 0;
 
 // Included inside the Explorer implementation namespace. All mutable state
 // and callbacks belong to the primary taskbar's XAML dispatcher thread.
@@ -2663,6 +3029,9 @@ bool TrayClickPointHook(void* object,
                         bool right,
                         bool doubleClick,
                         int device) {
+    if (!right && OnTaskbarUiThread(g_taskbar)) {
+        PublishFlyoutAnchors();
+    }
     if (DeferNativeTrayClick(right)) {
         return true;
     }
@@ -2670,6 +3039,9 @@ bool TrayClickPointHook(void* object,
 }
 
 bool TrayClickHook(void* object, bool right, bool doubleClick) {
+    if (!right && OnTaskbarUiThread(g_taskbar)) {
+        PublishFlyoutAnchors();
+    }
     if (DeferNativeTrayClick(right)) {
         return true;
     }
@@ -2685,6 +3057,7 @@ bool HookTrayClicks() {
         return false;
     }
     g_trayClickModuleSeen = true;
+    DockFlyout::HookLanguageModel();
     void* point = QsPanelEscape::detail::FindExactDecoratedSymbol(
         module,
         L"?OnClicked@IconView@implementation@SystemTray@winrt@@IEAA_NAEBUPoint@Foundation@Windows@4@_N1W4PointerDeviceType@Input@Devices@74@@Z");
@@ -2737,6 +3110,7 @@ void AttachPanelInput() {
                 if (!root) {
                     return;
                 }
+                PublishFlyoutAnchors();
                 auto point = args.GetCurrentPoint(root);
                 PanelKind target = PanelButton(
                     args.OriginalSource().try_as<DependencyObject>());
@@ -2902,96 +3276,6 @@ void StopPanelCoordinator() {
     }
 }
 
-void StopQuickSettingsWatch() {
-    if (g_quickSettingsTimer) {
-        KillTimer(nullptr, g_quickSettingsTimer);
-        g_quickSettingsTimer = 0;
-    }
-    g_quickSettings = nullptr;
-    g_quickSettingsChecksLeft = 0;
-}
-
-std::optional<double> QuickSettingsTrayShiftDip() {
-    if (!g_parts.nestedTray) {
-        return g_trayShiftDip;
-    }
-
-    auto root = g_parts.root.get();
-    auto trayVisual = g_parts.trayVisual.get();
-    if (!root || !trayVisual) {
-        return std::nullopt;
-    }
-    try {
-        auto geometry = MeasureIntegratedRootGeometry(root);
-        if (!geometry) {
-            return std::nullopt;
-        }
-        const auto trayBounds = BoundsOnIntegratedScreen(
-            trayVisual, root, *geometry, PanelBorder(trayVisual));
-        if (trayBounds.Width <= 0) {
-            return std::nullopt;
-        }
-
-        // The flyout is normally right-aligned to the work area. Its right
-        // edge follows the measured tray edge in the integrated layout.
-        return trayBounds.X + trayBounds.Width - geometry->width;
-    } catch (winrt::hresult_error const& error) {
-        Trace(L"quick settings tray bounds failed: 0x%08X %s",
-              static_cast<unsigned>(error.code()), error.message().c_str());
-        return std::nullopt;
-    }
-}
-
-void PlaceQuickSettings(HWND hWnd) {
-    if (!g_settings.groupedDock) {
-        return;
-    }
-    HWND taskbar = g_taskbar;
-    RECT rect{};
-    MONITORINFO monitorInfo{sizeof(monitorInfo)};
-    if (!IsWindow(hWnd) || !IsWindow(taskbar) || !GetWindowRect(hWnd, &rect) ||
-        !GetMonitorInfoW(MonitorFromWindow(taskbar, MONITOR_DEFAULTTONEAREST),
-                         &monitorInfo)) {
-        return;
-    }
-
-    const auto trayShiftDip = QuickSettingsTrayShiftDip();
-    if (!trayShiftDip) {
-        Trace(L"quick settings placement skipped: tray position unavailable");
-        return;
-    }
-
-    // Windows' own position is against the work area's right edge; move it
-    // by the measured tray shift in the integrated layout, or the helper's
-    // existing sibling translation on older builds.
-    const double scale = GetDpiForWindow(taskbar) / 96.0;
-    const int width = rect.right - rect.left;
-    const int left = monitorInfo.rcWork.right - width +
-                     static_cast<int>(std::lround(*trayShiftDip * scale));
-    if (rect.left == left) {
-        return;
-    }
-
-    SetWindowPos(hWnd, nullptr, left, rect.top, 0, 0,
-                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-    Trace(L"quick settings moved: x %ld -> %d (tray shift %.1f DIP%s)",
-          rect.left, left, *trayShiftDip,
-          g_parts.nestedTray ? L", measured" : L"");
-}
-
-// Windows may still place the window while its entrance animation starts;
-// keep it in place for a moment.
-void CALLBACK QuickSettingsTimerProc(HWND, UINT, UINT_PTR, DWORD) {
-    if (g_unloading.load() || !PanelVisible(g_quickSettings)) {
-        StopQuickSettingsWatch();
-        return;
-    }
-    PlaceQuickSettings(g_quickSettings);
-    if (--g_quickSettingsChecksLeft <= 0) {
-        StopQuickSettingsWatch();
-    }
-}
-
 void UpdateLegacyQuickSettingsHold(HWND window) {
     if (g_panelCoordinatorStarted) {
         return;
@@ -3023,16 +3307,7 @@ void CALLBACK PanelEventTimerProc(HWND, UINT, UINT_PTR timer, DWORD) {
     g_quickSettingsDirty = nullptr;
     if (quick) {
         UpdateLegacyQuickSettingsHold(quick);
-        if (PanelVisible(quick)) {
-            StopQuickSettingsWatch();
-            g_quickSettings = quick;
-            PlaceQuickSettings(quick);
-            g_quickSettingsChecksLeft = kQuickSettingsChecks;
-            g_quickSettingsTimer = SetTimer(nullptr, 0, kQuickSettingsCheckMs,
-                                            QuickSettingsTimerProc);
-        } else if (quick == g_quickSettings) {
-            StopQuickSettingsWatch();
-        }
+
     }
     if (g_panelEventDirty) {
         g_panelEventDirty = false;
@@ -3143,7 +3418,6 @@ void StopFlyoutPlacement() {
     g_panelEventDirty = false;
     g_xamlPopupDirty = false;
     g_quickSettingsDirty = nullptr;
-    StopQuickSettingsWatch();
 }
 
 // -----------------------------------------------------------------------------
@@ -3164,6 +3438,10 @@ void CALLBACK PollTimerProc(HWND, UINT, UINT_PTR, DWORD) {
     HWND taskbar = g_taskbar;
     if (g_unloading.load(std::memory_order_acquire) || !IsWindow(taskbar)) {
         return;
+    }
+    if (!DockFlyout::languageModelSeen.load() && GetModuleHandleW(L"SystemTray.dll")) {
+        DockFlyout::HookLanguageModel();
+        Wh_ApplyHookOperations();
     }
     const bool ready = GetPropW(taskbar, kPanelReady) != nullptr;
     if (ready && !g_panelCoordinatorStarted) {
@@ -3207,6 +3485,7 @@ void CALLBACK PollTimerProc(HWND, UINT, UINT_PTR, DWORD) {
         return;
     }
     UpdateGroupedLayout(true);
+    PublishFlyoutAnchors();
     UpdateIntegratedWindowRegion();
     SyncCornerTargets(taskbar);
 }
@@ -3223,6 +3502,7 @@ void StartTaskbarWatch(HWND taskbar) {
     }
     StartFlyoutPlacement();
     StartPanelCoordinator();
+    PublishFlyoutAnchors();
 }
 
 using TrayUI_SlideWindow_t = void(WINAPI*)(void* pThis,
@@ -3270,6 +3550,7 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
     g_hiding = false;
 
     if (show && !IsTaskbarHiddenOnScreen(hWnd)) {
+        PublishFlyoutAnchors();
         UpdateIntegratedWindowRegion();
         SyncCornerTargets(hWnd);
     }
@@ -3343,6 +3624,7 @@ void WINAPI StartOnUiThread(PVOID parameter) {
     StartTaskbarWatch(taskbar);
     if (!IsTaskbarHiddenOnScreen(taskbar)) {
         UpdateGroupedLayout(true);
+        PublishFlyoutAnchors();
         UpdateIntegratedWindowRegion();
         SyncCornerTargets(taskbar);
     } else if (g_settings.groupedDock) {
@@ -3355,6 +3637,9 @@ void WINAPI StartOnUiThread(PVOID parameter) {
 }
 
 void WINAPI CleanupOnUiThread(PVOID) {
+    DockFlyout::Clear();
+    g_anchorRoot={};
+    for (auto& button:g_anchorButtons) button={};
     if (g_pollTimer) {
         KillTimer(nullptr, g_pollTimer);
         g_pollTimer = 0;
@@ -3643,10 +3928,15 @@ void Uninitialize() {
 }  // namespace QsHostLoader
 
 BOOL Wh_ModInit() {
+    if (!DockFlyout::Init()) return FALSE;
     if (QsPanelEscape::detail::IsShellHostProcess()) {
         return QsHostLoader::Initialize();
     }
     LoadSettings();
+    DockFlyout::Clear();
+    DockFlyout::captureLanguage=CaptureLanguageAnchor;
+    DockFlyout::languageModelSeen.store(false);
+    DockFlyout::HookLanguage();
     g_unloading.store(false, std::memory_order_release);
     // Windhawk may reuse the same mapped DLL during settings reload. Hooks
     // have been removed by the engine, so registration flags must be reset.
@@ -3689,6 +3979,7 @@ void Wh_ModAfterInit() {
 }
 
 void Wh_ModBeforeUninit() {
+    DockFlyout::stopping.store(true);
     if (QsPanelEscape::detail::IsShellHostProcess()) {
         QsHostLoader::Uninitialize();
         return;
@@ -3709,4 +4000,11 @@ void Wh_ModBeforeUninit() {
 BOOL Wh_ModSettingsChanged(BOOL* bReload) {
     *bReload = TRUE;
     return TRUE;
+}
+// Windhawk invokes this after removing hooks and draining their callbacks.
+void Wh_ModUninit() {
+    if (DockFlyout::languageModule) {
+        FreeLibrary(DockFlyout::languageModule);
+        DockFlyout::languageModule=nullptr;
+    }
 }
