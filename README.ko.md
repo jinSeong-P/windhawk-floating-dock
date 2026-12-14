@@ -9,7 +9,7 @@ OLED 화면의 번인 걱정도 덜 수 있습니다.
 
 ![떠 있는 독이 화면 아래 끝에서 올라와 살짝 튀어 오르며 자리를 잡은 뒤, 다시 내려가 화면에 아무것도 남지 않는 모습](docs/reveal.gif)
 
-현재 버전: **1.0.9** · Windows 11 · [변경 기록](CHANGELOG.md) ·
+소스 버전 · **Helpers 1.0.11** · **Motion 1.0.10** · Windows 11 · [변경 기록](CHANGELOG.md) ·
 [GPL-3.0](LICENSE)
 
 ## 목차
@@ -102,7 +102,8 @@ OLED 화면의 번인 걱정도 덜 수 있습니다.
 
 | 배치 | 모양 | Styler 프리셋 | *Tray next to the dock* |
 | --- | --- | --- | --- |
-| **mac** | 독과 트레이를 나란히 붙여 함께 가운데 | `taskbar-styler-mac.json` | 켬 |
+| **mac (26H2 통합 트레이)** | Windows가 독과 트레이를 포함한 프레임을 가운데 정렬 | `taskbar-styler-mac-26h2.json` | 켬 |
+| **mac (분리형 트레이)** | 독과 트레이를 나란히 붙여 함께 가운데 | `taskbar-styler-mac.json` | 켬 |
 | **left** | 독은 왼쪽 끝, 트레이는 오른쪽 끝 | `taskbar-styler-left.json` | 끔 |
 
 **mac**
@@ -114,8 +115,12 @@ OLED 화면의 번인 걱정도 덜 수 있습니다.
 ![left 배치: 앱 아이콘은 왼쪽 끝의 둥근 막대에, 시스템 트레이는 오른쪽 끝의 둥근 막대에 놓인 모습](docs/layout-left.png)
 
 나중에 배치를 바꾸려면 다른 프리셋으로 3단계와 5단계를 다시 하면 됩니다.
-두 프리셋 모두 시작 버튼 안쪽 여백을 고정하므로, 로그아웃하지 않아도 바로
-적용됩니다.
+
+26H2 통합 트레이에서는 Styler의 `clickThroughTaskbar`를 꺼 두세요.
+Helpers가 독 배경의 `FloatingDockHelpers.CenteredTray` 태그로 프리셋을
+확인하고 클릭 영역을 설정합니다. `DockOffset`과 `TrayGap`은 0으로 유지하세요.
+가운데 정렬된 프레임 안의 간격은 Styler에서 조절합니다. `DockTopGap`이나
+`DockBottomGap`을 바꾸면 검색 아이콘의 위아래 여백도 같은 값으로 맞추세요.
 
 ## 사용 방법
 
@@ -160,7 +165,7 @@ Windhawk에서 모드를 열고 **설정**(Settings)을 누르면 바꿀 수 있
 | 설정 | 하는 일 | 기본값 |
 | --- | --- | --- |
 | Tray next to the dock (macOS style) | 트레이를 가운데 독 옆에 붙임. Windows 맞춤도 켜면 가운데, 끄면 왼쪽으로 설정 | 켬 |
-| Gap between dock and tray | 두 막대 사이 간격(DIP) | 8 |
+| Gap between dock and tray | 분리형 트레이의 mac 배치에서 두 막대 사이 간격(DIP) | 8 |
 | Hot corners | 왼쪽 아래 구석은 시작, 오른쪽 아래 구석은 바탕 화면 보기 | 켬 |
 | Diagnostic trace file | `%TEMP%\floating-dock-helpers.log`에 기록을 남김 | 끔 |
 
@@ -237,6 +242,12 @@ Windhawk에서 모드를 열고 **설정**(Settings)을 누르면 바꿀 수 있
 
 ## 개발자 정보
 
+Python 3.10 이상과 C++17 컴파일러를 준비하고 `python -B tests/run.py`를
+실행하세요. Windows에서 Windhawk에 포함된 Clang을 찾으면 사용하고, 그 외에는
+`g++`를 사용합니다. 환경 변수 `CXX`로 컴파일러를 직접 지정할 수 있습니다. 프리셋 4개를 검사하고 두 모드의 소스에서 영역·배치·숨김·알림 판단
+함수를 추출해 임시 폴더에서 빌드하고 실행합니다. 두 모드는 각각 한 파일로
+배포할 수 있습니다. 이 검사는 Explorer를 실행하거나 XAML을 조작하지 않습니다.
+
 <details>
 <summary><strong>모드가 PC에서 바꾸는 것</strong></summary>
 
@@ -257,11 +268,10 @@ Windhawk에서 모드를 열고 **설정**(Settings)을 누르면 바꿀 수 있
 - 슬라이드는 작업 표시줄 자체의 XAML 콘텐츠를 Composition API로 움직입니다.
   실제 창은 콘텐츠가 화면 밖에 있거나 투명할 때만 옮기므로, 둘이 바뀌는 순간
   깜빡임이 없습니다.
-- Taskbar Styler는 자신이 지정한 여백과 맞춤을 다시 적용하므로, mac 배치는 독과
-  트레이를 RenderTransform으로 옮깁니다. Styler의 클릭 통과 영역은
-  `TransformToVisual`로 측정되는데, 새 변환은 렌더링된 뒤에야 반영됩니다. 그래서
-  Helpers는 렌더링을 기다렸다가 레이아웃을 다시 계산하게 해, 클릭 통과 영역이 독을
-  자르지 않게 합니다.
+- 분리형 트레이의 mac 배치에서는 Helpers가 `RenderTransform`으로 독과 트레이를
+  옮깁니다. 렌더링이 끝나면 레이아웃을 다시 계산해 Styler가 `TransformToVisual`로
+  클릭 통과 영역을 측정할 수 있게 합니다. 통합 트레이에서는 Helpers가 한 프레임에서
+  두 막대를 측정하고 경계가 바뀌면 창 영역을 갱신합니다.
 - 가장자리 전체에서 나타나기는 커서가 클릭 통과 영역 밖의 아래 끝에 머물면
   Windows 자체의 `TrayUI::Unhide`를 마우스로 불러낸 것과 같은 인자로 호출합니다.
 - 패널이 열려 있는 동안 Helpers가 독을 고정하고, Motion은 Windows의 숨김 요청을

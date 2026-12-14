@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.0.11 / Motion 1.0.10 (2026-12-14)
+
+- **26H2 submenu & flyout alignment:** Keep `Taskbar.TaskbarFrame` left-aligned
+  (`HorizontalAlignment=Left`, `Margin=0`, `offsetX = 0`) in
+  `styler-presets/taskbar-styler-mac-26h2.json` and center the combined dock
+  and tray dynamically via `DockOffset = max((DockContainerWidth - DockRepeaterWidth - 6) / 2, 0)`
+  with `SearchIconButton` using `Margin=0,$DockTopGap,0,$DockBottomGap`. This
+  eliminates the `-offsetX` horizontal shift on Tray Overflow, Jump Lists, Task
+  View desktop hover flyouts, and previews across resolutions and DPI scales.
+- **Drag-hover Show Desktop (`dragHoverShowDesktopMs`, default 800 ms):**
+  Holding a dragged file over either the Show Desktop button or the bottom-right
+  screen corner toggles Show Desktop once without stealing mouse capture or
+  interrupting OLE drag-and-drop.
+- **Helpers 1.0.11 reliability & geometry fixes:** Separate original, applied,
+  and external `SetWindowRgn` ownership so live dock/tray updates (`A -> B`)
+  never discard new click bounds; validate single-generation 26H2 geometry
+  snapshots against contradictory nested-tray frames; guard diagnostic WinRT
+  reads and callbacks; respect actual `root.HorizontalAlignment()` in
+  `MeasureIntegratedRootGeometry`; replace `SendMessageCallbackW` raw DLL
+  callbacks with safe async close checks; clamp Quick Settings to the active
+  monitor work area; clean up UI timers and subclass on `WM_NCDESTROY`.
+- **Motion 1.0.10 reliability & 26H2 motion fixes:** Isolate UI-thread
+  animation state and HWND generations; guard unload opacity recovery and
+  deferred attention `TrayUI*` lifetime; pass persistent globals to
+  `SetFunctionHook` and reset reload state in `Wh_ModInit`; handle 26H2 nested
+  tray scale-pop, edge-poll fullscreen checks, and pending hide resume
+  consumption.
+- **Safe ABI & symbol lifecycle:** Drop blind `0x10` `FrameHeight` offset
+  fallbacks on unknown builds (fall back safely to native taskbar), reuse a
+  single `taskbar.dll` handle across retries, and separate per-capability
+  readiness.
+- **Automated verification (`tests/`):** Added `tests/run.py`,
+  `tests/regression.cpp` (65 C++ checks including 26H2 trace replay), and
+  `tests/check_presets.py` (preset contract & hook-safety guard).
+
 ## 1.0.9 (2026-10-17)
 
 - Recover by themselves after a Windows update. A new taskbar.dll needs new
