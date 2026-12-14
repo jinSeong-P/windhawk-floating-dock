@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.12 / Motion 1.0.11 (Unreleased)
+## 1.0.12 / Motion 1.0.11 (2026-12-14)
 
 - **Smoother reveal:** Motion uses `cubic-bezier(0.22,1,0.36,1)` to ease the
   dock up from the bottom edge, including the approach to the Expressive
