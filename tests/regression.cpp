@@ -179,6 +179,58 @@ void TestRevealCurve() {
     Check(curve.y2 == 1.0f, "reveal settles at zero speed");
 }
 
+void TestBalancedPopAmplitude() {
+    using namespace MotionPolicy;
+    const PopScale dock = BalancedPopAmplitude(794, 56, 56, 0.01);
+    const PopScale tray = BalancedPopAmplitude(284, 80, 56, 0.01);
+    constexpr double tolerance = 1e-6;
+    Check(std::abs(794.0 * dock.x - 3.64) < tolerance &&
+              std::abs(56.0 * dock.y - 1.008) < tolerance,
+          "dock expands by 3.64 x 1.008 DIP at 1%");
+    Check(std::abs(284.0 * tray.x - 3.64) < tolerance &&
+              std::abs(80.0 * tray.y - 1.008) < tolerance,
+          "tray uses the dock reference height for both axes");
+    Check(std::abs(794.0 * dock.x - 284.0 * tray.x) < tolerance,
+          "dock and tray expand equally in width");
+    Check(std::abs(56.0 * dock.y - 80.0 * tray.y) < tolerance,
+          "dock and tray expand equally in height");
+
+    const PopScale wide = BalancedPopAmplitude(1200, 56, 56, 0.01);
+    Check(wide.x < 0.005f && std::abs(1200.0 * wide.x - 3.64) < tolerance,
+          "adding icons does not stretch the pop on a wide dock");
+    const PopScale small = BalancedPopAmplitude(284, 80, 48, 0.005);
+    Check(std::abs(284.0 * small.x - 1.56) < tolerance &&
+              std::abs(80.0 * small.y - 0.432) < tolerance,
+          "preserve fractional expansion at a smaller height and amplitude");
+
+    Check(kMaxPopAxisAmplitude == 0.04f, "cap each pop axis at 4%");
+    const PopScale narrow = BalancedPopAmplitude(1, 80, 56, 0.01);
+    Check(narrow.x == kMaxPopAxisAmplitude &&
+              std::abs(80.0 * narrow.y - 1.008) < tolerance,
+          "tiny width clamps only horizontal expansion");
+    const PopScale shallow = BalancedPopAmplitude(284, 1, 56, 0.01);
+    Check(shallow.y == kMaxPopAxisAmplitude &&
+              std::abs(284.0 * shallow.x - 3.64) < tolerance,
+          "tiny height clamps only vertical expansion");
+
+    auto noPop = [](PopScale scale) {
+        return scale.x == 0.0f && scale.y == 0.0f;
+    };
+    constexpr double infinity = std::numeric_limits<double>::infinity();
+    constexpr double invalid[] = {0.0, -1.0, infinity, -infinity,
+                                  std::numeric_limits<double>::quiet_NaN()};
+    for (double value : invalid) {
+        Check(noPop(BalancedPopAmplitude(value, 80, 56, 0.01)),
+              "invalid part width disables pop");
+        Check(noPop(BalancedPopAmplitude(284, value, 56, 0.01)),
+              "invalid part height disables pop");
+        Check(noPop(BalancedPopAmplitude(284, 80, value, 0.01)),
+              "invalid reference height disables pop");
+        Check(noPop(BalancedPopAmplitude(284, 80, 56, value)),
+              "invalid amplitude disables pop");
+    }
+}
+
 void TestMotion() {
     using namespace MotionPolicy;
     Check(!ContentVisible(false, true, false), "normal hidden opacity");
@@ -221,6 +273,7 @@ int main() {
     TestAnchorCenteredLeft();
     TestRevealClipDeferral();
     TestRevealCurve();
+    TestBalancedPopAmplitude();
     TestMotion();
     std::printf(
         "PASS: %d checks across region, 26H2 layout, flyout and motion\n",

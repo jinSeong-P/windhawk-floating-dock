@@ -6,6 +6,9 @@
   dock up from the bottom edge, including the approach to the Expressive
   overshoot. The hide curve is unchanged. Motion sets the
   base `Translation` before stopping an animation to prevent snapback.
+- **Expressive scale** uses the dock's height to size the pop so the dock and
+  tray expand by the same number of pixels on each axis, regardless of how
+  many icons are on the dock.
 - **26H2 integrated tray (build 26300):** Helpers leaves the taskbar unclipped
   while hidden or while Motion has set `FloatingDock.RevealAnimating.v1`. When
   the reveal finishes, Motion clears the property and posts

@@ -28,7 +28,8 @@ Requires **Automatically hide the taskbar** to be on (Settings > Personalization
   accelerates away on hide. If a reveal interrupts a hide, it continues
   from the current position.
 - **Dock pop.** With the *Expressive scale* profile the dock and the system
-  tray grow slightly as they land, following a SwiftUI-style spring.
+  tray follow the same spring as they land. The dock height sets how far
+  both expand, so adding icons does not increase the stretch.
 - **Invisible while hidden.** Windows keeps a 1-2 px strip of the hidden
   taskbar on screen so the mouse can reach it, which is a burn-in risk on OLED
   panels. The content is fully transparent while hidden; the strip still
@@ -96,7 +97,7 @@ Windhawk taskbar mods in the official ramensoftware/windhawk-mods repository.
   $description: How far past its resting position the taskbar travels before settling.
 - scaleBouncePercent: 1
   $name: Expressive scale pop (%)
-  $description: How much the dock and the tray grow as they arrive. 0 turns the pop off.
+  $description: Sets the pop strength relative to dock height. Each axis is capped at 4% growth. Set to 0 to turn the pop off.
 - scalePopDurationMs: 550
   $name: Expressive scale pop duration in ms
   $description: Perceptual duration of the pop spring, as in SwiftUI's spring(duration:bounce:).
@@ -169,6 +170,36 @@ namespace numerics = winrt::Windows::Foundation::Numerics;
 
 // BEGIN PORTABLE POLICY
 namespace MotionPolicy {
+struct PopScale {
+    float x = 0.0f;
+    float y = 0.0f;
+};
+
+constexpr float kMaxPopAxisAmplitude = 0.04f;
+
+// Return deltas from unit scale. Both parts share the same DIP expansion
+// until a small part reaches the per-axis limit.
+inline PopScale BalancedPopAmplitude(double partWidth,
+                                     double partHeight,
+                                     double referenceHeight,
+                                     double amplitude) {
+    if (!std::isfinite(partWidth) || !std::isfinite(partHeight) ||
+        !std::isfinite(referenceHeight) || !std::isfinite(amplitude) ||
+        partWidth <= 0 || partHeight <= 0 || referenceHeight <= 0 ||
+        amplitude <= 0) {
+        return {};
+    }
+
+    const double strength = referenceHeight * amplitude;
+    auto axis = [strength](double extent, double factor) {
+        const double delta = strength / extent * factor;
+        return delta >= kMaxPopAxisAmplitude ? kMaxPopAxisAmplitude
+                                             : static_cast<float>(delta);
+    };
+
+    return {axis(partWidth, 6.5), axis(partHeight, 1.8)};
+}
+
 struct CubicBezier {
     float x1;
     float y1;
@@ -1050,12 +1081,6 @@ bool FindScaleParts(DependencyObject const& node,
     return true;
 }
 
-bool ValidPart(FrameworkElement const& part) {
-    return part && std::isfinite(part.ActualWidth()) &&
-           std::isfinite(part.ActualHeight()) && part.ActualWidth() > 0 &&
-           part.ActualHeight() > 0;
-}
-
 // Impulse response of a spring with SwiftUI's duration/bounce
 // parameterization: stiffness = (2π/duration)², damping ratio = 1 - bounce.
 double SpringImpulse(double t, double durationSeconds, double bounce) {
@@ -1073,9 +1098,9 @@ int StartScalePop(HWND hWnd, UIElement const& root) {
     const UINT_PTR generation = Generation(hWnd);
     StopScalePop(hWnd);
 
-    const float amplitude = g_settings.scaleBouncePercent / 100.0f;
+    const double amplitude = g_settings.scaleBouncePercent / 100.0;
     auto compositor = GetCompositor(hWnd);
-    if (!compositor || amplitude <= 0.0f) {
+    if (!compositor || amplitude <= 0.0) {
         return 0;
     }
 
@@ -1091,16 +1116,14 @@ int StartScalePop(HWND hWnd, UIElement const& root) {
         if (!parts.nestedTray && parts.rootGrid) {
             parts.background = parts.rootGrid;
         }
-        if (!ValidPart(parts.background) ||
-            (parts.tray && !ValidPart(parts.trayGrid))) {
+        if (!parts.background && (!parts.tray || !parts.trayGrid)) {
             return 0;
         }
     } catch (...) {
         return 0;
     }
 
-    // Normalize the impulse response to its peak, and end the pop once it
-    // stays within 2% of the peak.
+    // End the pop once the impulse stays within 2% of its peak.
     const double springDuration = g_settings.scalePopDurationMs / 1000.0;
     const double bounce = g_settings.scalePopBounceX100 / 100.0;
     double peakValue = 0.0;
@@ -1121,17 +1144,31 @@ int StartScalePop(HWND hWnd, UIElement const& root) {
         return 0;
     }
 
-    // The same curve for both paths.
-    std::vector<float> scales;
+    // Use the same timeline for Composition and XAML. The duration scan
+    // samples more densely, so normalize to the peak of the actual keyframes.
+    struct PopFrame {
+        int ms = 0;
+        double spring = 0.0;
+    };
+
+    std::array<PopFrame, kScalePopKeyframes + 1> frames{};
+    frames.back().ms = durationMs;
+    double sampledPeak = 0.0;
     for (int k = 1; k < kScalePopKeyframes; k++) {
-        const float progress = static_cast<float>(k) / kScalePopKeyframes;
-        scales.push_back(
-            1.0f + amplitude * static_cast<float>(
-                                   SpringImpulse(progress * durationMs / 1000.0,
-                                                 springDuration, bounce) /
-                                   peakValue));
+        auto& frame = frames[k];
+        frame.ms = durationMs * k / kScalePopKeyframes;
+        frame.spring = SpringImpulse(frame.ms / 1000.0, springDuration, bounce);
+        sampledPeak = std::max(sampledPeak, frame.spring);
+    }
+    if (sampledPeak <= 0.0) {
+        return 0;
+    }
+    for (auto& frame : frames) {
+        frame.spring /= sampledPeak;
     }
 
+    // Measure the dock first. A tray without a usable dock uses its own height.
+    double referenceHeight = 0.0;
     bool dockStarted = false;
     bool trayStarted = false;
     for (bool isTray : {false, true}) {
@@ -1140,7 +1177,22 @@ int StartScalePop(HWND hWnd, UIElement const& root) {
                 return 0;
             }
             auto part = isTray ? parts.trayGrid : parts.background;
-            if (!part) {
+            if (!part || (isTray && !parts.tray)) {
+                continue;
+            }
+            const double width = part.ActualWidth();
+            const double height = part.ActualHeight();
+            if (!std::isfinite(width) || !std::isfinite(height) ||
+                width <= 0.0 || height <= 0.0) {
+                continue;
+            }
+            if (!isTray) {
+                referenceHeight = height;
+            }
+            const auto delta = MotionPolicy::BalancedPopAmplitude(
+                width, height, referenceHeight > 0.0 ? referenceHeight : height,
+                amplitude);
+            if (delta.x == 0.0f && delta.y == 0.0f) {
                 continue;
             }
 
@@ -1151,34 +1203,28 @@ int StartScalePop(HWND hWnd, UIElement const& root) {
                 if (!std::isfinite(offset.X) || !std::isfinite(offset.Y) ||
                     !std::isfinite(border.Left + border.Right) ||
                     !std::isfinite(border.Top + border.Bottom) ||
-                    part.ActualWidth() <= border.Left + border.Right ||
-                    part.ActualHeight() <= border.Top + border.Bottom) {
+                    width <= border.Left + border.Right ||
+                    height <= border.Top + border.Bottom) {
                     continue;
                 }
                 auto transform = PartTransform(parts.tray);
-                transform.CenterX(
-                    offset.X + border.Left +
-                    (part.ActualWidth() - border.Left - border.Right) / 2);
-                transform.CenterY(
-                    offset.Y + border.Top +
-                    (part.ActualHeight() - border.Top - border.Bottom) / 2);
+                transform.CenterX(offset.X + border.Left +
+                                  (width - border.Left - border.Right) / 2);
+                transform.CenterY(offset.Y + border.Top +
+                                  (height - border.Top - border.Bottom) / 2);
 
                 animation::Storyboard storyboard;
-                for (const wchar_t* property : {L"ScaleX", L"ScaleY"}) {
+                for (bool horizontal : {true, false}) {
+                    const auto property = horizontal ? L"ScaleX" : L"ScaleY";
+                    const float axis = horizontal ? delta.x : delta.y;
                     animation::DoubleAnimationUsingKeyFrames keyframes;
-                    auto add = [&](double value, int ms) {
+                    for (const auto& sample : frames) {
                         animation::LinearDoubleKeyFrame frame;
-                        frame.Value(value);
+                        frame.Value(1.0 + axis * sample.spring);
                         frame.KeyTime(animation::KeyTimeHelper::FromTimeSpan(
-                            Milliseconds(ms)));
+                            std::chrono::milliseconds(sample.ms)));
                         keyframes.KeyFrames().Append(frame);
-                    };
-                    add(1.0, 0);
-                    for (size_t k = 0; k < scales.size(); k++) {
-                        add(scales[k], static_cast<int>(durationMs * (k + 1) /
-                                                        kScalePopKeyframes));
                     }
-                    add(1.0, durationMs);
                     animation::Storyboard::SetTarget(keyframes, transform);
                     animation::Storyboard::SetTargetProperty(keyframes,
                                                              property);
@@ -1192,26 +1238,26 @@ int StartScalePop(HWND hWnd, UIElement const& root) {
                 g_trayPops.insert_or_assign(hWnd, storyboard);
                 trayStarted = true;
 
-                Trace(L"scale pop on the tray (RenderTransform) %.0fx%.0f, "
-                      L"%dms",
-                      part.ActualWidth(), part.ActualHeight(), durationMs);
+                Trace(L"scale pop on tray %.2fx%.2f, X=%.4f%% Y=%.4f%%, %dms",
+                      width, height, delta.x * 100.0, delta.y * 100.0,
+                      durationMs);
                 continue;
             }
 
-            const numerics::float3 center{
-                static_cast<float>(part.ActualWidth() / 2),
-                static_cast<float>(part.ActualHeight() / 2), 0.0f};
+            const numerics::float3 center{static_cast<float>(width / 2),
+                                          static_cast<float>(height / 2), 0.0f};
 
             auto animation = compositor.CreateVector3KeyFrameAnimation();
             auto linear = compositor.CreateLinearEasingFunction();
-            animation.InsertKeyFrame(0.0f, {1.0f, 1.0f, 1.0f});
-            for (size_t k = 0; k < scales.size(); k++) {
+            for (const auto& sample : frames) {
                 const float progress =
-                    static_cast<float>(k + 1) / kScalePopKeyframes;
-                animation.InsertKeyFrame(progress, {scales[k], scales[k], 1.0f},
-                                         linear);
+                    static_cast<float>(sample.ms) / durationMs;
+                const float sx =
+                    static_cast<float>(1.0 + delta.x * sample.spring);
+                const float sy =
+                    static_cast<float>(1.0 + delta.y * sample.spring);
+                animation.InsertKeyFrame(progress, {sx, sy, 1.0f}, linear);
             }
-            animation.InsertKeyFrame(1.0f, {1.0f, 1.0f, 1.0f}, linear);
             animation.Duration(Milliseconds(durationMs));
 
             part.CenterPoint(center);
@@ -1226,9 +1272,8 @@ int StartScalePop(HWND hWnd, UIElement const& root) {
                 {winrt::make_weak<UIElement>(part), animation});
             dockStarted = true;
 
-            Trace(L"scale pop on %s#%s %.0fx%.0f, %dms",
-                  winrt::get_class_name(part).c_str(), part.Name().c_str(),
-                  part.ActualWidth(), part.ActualHeight(), durationMs);
+            Trace(L"scale pop on dock %.2fx%.2f, X=%.4f%% Y=%.4f%%, %dms",
+                  width, height, delta.x * 100.0, delta.y * 100.0, durationMs);
         } catch (winrt::hresult_error const& e) {
             Trace(L"scale pop skipped a part: 0x%08X %s",
                   static_cast<unsigned>(e.code()), e.message().c_str());
