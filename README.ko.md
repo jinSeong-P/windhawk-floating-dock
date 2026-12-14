@@ -9,7 +9,7 @@ OLED 화면의 번인 걱정도 덜 수 있습니다.
 
 ![떠 있는 독이 화면 아래 끝에서 올라와 살짝 튀어 오르며 자리를 잡은 뒤, 다시 내려가 화면에 아무것도 남지 않는 모습](docs/reveal.gif)
 
-소스 버전 · **Helpers 1.0.11** · **Motion 1.0.10** · Windows 11 · [변경 기록](CHANGELOG.md) ·
+소스 버전 · **Helpers 1.0.12** · **Motion 1.0.11** · Windows 11 · [변경 기록](CHANGELOG.md) ·
 [GPL-3.0](LICENSE)
 
 ## 목차
@@ -102,7 +102,7 @@ OLED 화면의 번인 걱정도 덜 수 있습니다.
 
 | 배치 | 모양 | Styler 프리셋 | *Tray next to the dock* |
 | --- | --- | --- | --- |
-| **mac (26H2 통합 트레이)** | Windows가 독과 트레이를 포함한 프레임을 가운데 정렬 | `taskbar-styler-mac-26h2.json` | 켬 |
+| **mac (26H2 통합 트레이)** | 왼쪽 정렬된 프레임 안에서 독과 트레이를 함께 가운데 정렬 | `taskbar-styler-mac-26h2.json` | 켬 |
 | **mac (분리형 트레이)** | 독과 트레이를 나란히 붙여 함께 가운데 | `taskbar-styler-mac.json` | 켬 |
 | **left** | 독은 왼쪽 끝, 트레이는 오른쪽 끝 | `taskbar-styler-left.json` | 끔 |
 
@@ -118,9 +118,12 @@ OLED 화면의 번인 걱정도 덜 수 있습니다.
 
 26H2 통합 트레이에서는 Styler의 `clickThroughTaskbar`를 꺼 두세요.
 Helpers가 독 배경의 `FloatingDockHelpers.CenteredTray` 태그로 프리셋을
-확인하고 클릭 영역을 설정합니다. `DockOffset`과 `TrayGap`은 0으로 유지하세요.
-가운데 정렬된 프레임 안의 간격은 Styler에서 조절합니다. `DockTopGap`이나
-`DockBottomGap`을 바꾸면 검색 아이콘의 위아래 여백도 같은 값으로 맞추세요.
+확인하고 클릭 영역을 설정합니다.
+`taskbar-styler-mac-26h2.json` 프리셋은
+`Taskbar.TaskbarFrame`을 왼쪽에 맞추고(`HorizontalAlignment=Left`, `Margin=0`),
+`DockOffset=max((DockContainerWidth-DockRepeaterWidth-6)/2,0)`으로 독과 트레이를
+함께 가운데에 배치합니다. 이 수식은 그대로 두고 `TrayGap`은 0으로 유지하세요.
+`DockTopGap`이나 `DockBottomGap`을 바꾸면 검색 아이콘의 위아래 여백도 같은 값으로 맞추세요.
 
 ## 사용 방법
 
@@ -128,6 +131,13 @@ Helpers가 독 배경의 `FloatingDockHelpers.CenteredTray` 태그로 프리셋�
 - **독 숨기기:** 마우스를 독에서 떼면 잠시 뒤 숨습니다.
 - **패널은 한 번에 바뀝니다.** 시작 메뉴가 열린 상태에서 검색, 빠른 설정,
   시계(알림), 숨김 아이콘 화살표를 누르면 시작 메뉴가 닫히고 새 패널이 열립니다.
+- **빠른 설정.** mac 배치(`groupedDock`)에서 Helpers는 빠른 설정이 열리기 전에
+  패널의 가로 중앙을 버튼에 맞춥니다. 버튼(`ControlCenterButton`)을 찾을 수 없으면
+  트레이를 기준으로 삼습니다.
+  세로 위치와 패널 크기는 Windows가 정한 값을 유지합니다.
+- **언어 선택기 / IME.** Helpers는 트레이에서 클릭한 언어 버튼을 기준으로
+  언어 선택기를 엽니다. 작업 표시줄을 왼쪽에 맞춘 경우에도 적용됩니다.
+  Win+Space 같은 단축키로 입력 언어를 전환할 때는 Windows 기본 동작을 따릅니다.
 - **패널을 쓰는 동안 독이 유지됩니다.** 마우스를 밖으로 옮겨도 패널이 닫히거나
   독이 숨지 않습니다.
 - **패널 닫기:** 패널 바깥을 클릭하거나 **Esc**를 누릅니다. 그러면 독도 평소처럼
@@ -136,6 +146,9 @@ Helpers가 독 배경의 `FloatingDockHelpers.CenteredTray` 태그로 프리셋�
   주 화면으로 돌아가고, 트레이 아이콘 메뉴에서는 그 메뉴만 닫습니다.
 - **핫 코너:** 독이 보일 때 왼쪽 아래 구석을 클릭하면 시작, 오른쪽 아래 구석을
   클릭하면 바탕 화면 보기가 실행됩니다.
+- **파일을 끌면서 바탕 화면 보기.** 파일을 끌어 바탕 화면 보기 버튼이나 화면
+  오른쪽 아래 구석에 잠시 멈추면(기본 800 ms) 바탕 화면 보기가 한 번 전환됩니다.
+  마우스 버튼을 놓지 않고 계속 파일을 끌 수 있습니다.
 
 Win+A, Win+N 같은 단축키로 패널을 열면 Windows 기본 동작을 따르므로, 패널이
 하나만 열리도록 하는 규칙이 보장되지 않습니다. 작업 보기(Win+Tab)도 Windows의
@@ -167,6 +180,7 @@ Windhawk에서 모드를 열고 **설정**(Settings)을 누르면 바꿀 수 있
 | Tray next to the dock (macOS style) | 트레이를 가운데 독 옆에 붙임. Windows 맞춤도 켜면 가운데, 끄면 왼쪽으로 설정 | 켬 |
 | Gap between dock and tray | 분리형 트레이의 mac 배치에서 두 막대 사이 간격(DIP) | 8 |
 | Hot corners | 왼쪽 아래 구석은 시작, 오른쪽 아래 구석은 바탕 화면 보기 | 켬 |
+| Drag-hover Show desktop delay (ms) | 파일을 바탕 화면 보기 버튼이나 오른쪽 아래 구석으로 끌어간 뒤 바탕 화면 보기가 전환될 때까지의 시간(`dragHoverShowDesktopMs`). 0으로 설정하면 끔 | 800 ms |
 | Diagnostic trace file | `%TEMP%\floating-dock-helpers.log`에 기록을 남김 | 끔 |
 
 ## 문제 해결
@@ -233,8 +247,9 @@ Windhawk에서 모드를 열고 **설정**(Settings)을 누르면 바꿀 수 있
 
 ## 알려진 제한
 
-- Windows 11 빌드 26200, 주 모니터, 아래쪽 작업 표시줄에서 검증했습니다. 다른
-  빌드와 다중 모니터는 충분히 검증하지 않았습니다. 핫 코너, 가장자리 전체에서
+- 기존 테스트는 Windows 11 25H2(빌드 26200)와 26H2(빌드 26300)에서 주 모니터
+  아래쪽에 작업 표시줄을 둔 상태로 진행했습니다. 다른 빌드와
+  다중 모니터는 충분히 검증하지 않았습니다. 핫 코너, 가장자리 전체에서
   나타나기, mac 배치는 주 모니터에 적용됩니다.
 - 패널이 하나만 열리는 규칙은 독 버튼으로 열 때 검증했습니다. 단축키로 열 때는
   Windows 기본 동작을 따릅니다.
@@ -252,8 +267,10 @@ Python 3.10 이상과 C++17 컴파일러를 준비하고 `python -B tests/run.py
 <summary><strong>모드가 PC에서 바꾸는 것</strong></summary>
 
 - 두 모드는 `explorer.exe` 안에서 동작합니다. Floating Dock Helpers는 빠른 설정
-  하위 화면의 Esc를 처리하기 위해 빠른 설정을 띄우는 `ShellHost.exe`에서도
-  동작합니다.
+  하위 화면에서 Esc를 처리하고 빠른 설정 창(`ControlCenterWindow`)이 표시되기
+  전에 위치를 조정하기 위해 `ShellHost.exe`에서도 동작합니다. user32 창 배치 훅은
+  `ShellHost.exe`에서 빠른 설정 창에만 적용합니다. 숨김 아이콘 패널은 배치 훅 없이
+  Windows가 위치를 정합니다.
 - Floating Dock Helpers는 배치 설정과 다를 때 Windows 작업 표시줄 맞춤 설정
   (`HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced`의
   `TaskbarAl`)을 기록합니다.
@@ -268,6 +285,21 @@ Python 3.10 이상과 C++17 컴파일러를 준비하고 `python -B tests/run.py
 - 슬라이드는 작업 표시줄 자체의 XAML 콘텐츠를 Composition API로 움직입니다.
   실제 창은 콘텐츠가 화면 밖에 있거나 투명할 때만 옮기므로, 둘이 바뀌는 순간
   깜빡임이 없습니다.
+- Motion은 독이 화면 아래 끝에서 부드럽게 올라오도록 나타날 때
+  `cubic-bezier(0.22,1,0.36,1)` 곡선을 사용합니다. Expressive 프로필에서
+  정지 위치를 살짝 넘어가는 구간에도 적용됩니다. 숨김 곡선은 그대로입니다.
+  독이 잠깐 시작 위치로 튀지 않도록 애니메이션을 멈추기 전에
+  `Translation`의 기본값을 목표 위치로 설정합니다.
+- 작업 표시줄이 숨겨져 있거나 Motion이 작업 표시줄 창에
+  `FloatingDock.RevealAnimating.v1` 속성을 설정한 동안에는 Helpers가 통합
+  트레이와 독의 창 영역을 자르지 않습니다. 독이 제자리에 도착하면 Motion은
+  이 속성을 지운 뒤 작업 표시줄의 메시지 처리 창에 `FloatingDock.RevealSettled.v1`을
+  보냅니다. Helpers는 다음 확인 주기까지 기다리지 않고 창 영역을 적용한 뒤
+  핫 코너와 플라이아웃의 기준 위치를 갱신합니다. 독이 올라오다가 다시 숨으면
+  Motion은 완료 메시지를 보내지 않고 표시 속성을 지웁니다. 숨김 애니메이션
+  도중에는 `FloatingDock.HideAnimating.v1` 속성으로 Helpers가 창 영역을
+  다시 자르지 않게 합니다. Motion이 없으면 Helpers는 작업 표시줄이 나타나는
+  즉시 창 영역을 적용합니다.
 - 분리형 트레이의 mac 배치에서는 Helpers가 `RenderTransform`으로 독과 트레이를
   옮깁니다. 렌더링이 끝나면 레이아웃을 다시 계산해 Styler가 `TransformToVisual`로
   클릭 통과 영역을 측정할 수 있게 합니다. 통합 트레이에서는 Helpers가 한 프레임에서
@@ -299,6 +331,11 @@ Python 3.10 이상과 C++17 컴파일러를 준비하고 `python -B tests/run.py
 방식은 [ramensoftware/windhawk-mods](https://github.com/ramensoftware/windhawk-mods)의
 GPLv3 모드에서 가져와 고쳐 썼습니다. Windhawk와 Windows 11 Taskbar Styler를 만든
 m417z에게 감사드립니다.
+
+트레이 코드는 EDM115와 기여자들이 만든 [Taskbar multi-tray](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/taskbar-multi-tray.wh.cpp)(MIT)를 참고했습니다.
+`ShellHost.exe`에서 빠른 설정이 표시되기 전에 위치를 정하고 클릭한 언어 버튼을
+`InputSwitch`의 기준 위치로 사용하는 방법을 [PR #3](https://github.com/jinSeong-P/windhawk-floating-dock/pull/3)에서
+제안한 @Bakuyuni에게 감사드립니다.
 
 ## 라이선스
 

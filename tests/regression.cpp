@@ -118,6 +118,119 @@ void TestIntegratedLayout() {
     Check(AcceptSample(recovery, normal, 12), "recover after two valid ticks");
 }
 
+void TestAnchorCenteredLeft() {
+    using DockPolicy::AnchorCenteredLeft;
+    Check(AnchorCenteredLeft(900, 940, 400, 0, 1920) == 720,
+          "center flyout on the tray button");
+    Check(AnchorCenteredLeft(-1000, -960, 400, -1920, 0) == -1180,
+          "center on a monitor left of the primary");
+    Check(AnchorCenteredLeft(-101, -96, 21, -200, 0) == -109,
+          "halve odd anchor and flyout widths separately");
+    Check(AnchorCenteredLeft(110, 150, 400, 100, 2020) == 100,
+          "clamp to the left work area edge");
+    Check(AnchorCenteredLeft(-60, -20, 400, -1920, 0) == -400,
+          "clamp to the right edge on a negative-coordinate monitor");
+    Check(AnchorCenteredLeft(320, 360, 400, 100, 380) == 100,
+          "align an oversized flyout with the work area left edge");
+
+    Check(AnchorCenteredLeft(200, 240, 0, 100, 500) == 100,
+          "zero flyout width");
+    Check(AnchorCenteredLeft(200, 240, -10, 100, 500) == 100,
+          "negative flyout width");
+    Check(AnchorCenteredLeft(200, 200, 40, 100, 500) == 100, "empty anchor");
+    Check(AnchorCenteredLeft(240, 200, 40, 100, 500) == 100, "reversed anchor");
+    Check(AnchorCenteredLeft(200, 240, 40, 100, 100) == 100, "empty work area");
+    Check(AnchorCenteredLeft(200, 240, 40, 500, 100) == 500,
+          "reversed work area");
+
+    constexpr int low = std::numeric_limits<int>::min();
+    constexpr int high = std::numeric_limits<int>::max();
+    Check(AnchorCenteredLeft(low, high, 100, low, high) == -51,
+          "anchor span exceeds int range");
+    Check(AnchorCenteredLeft(high - 20, high, 10, low, high) == high - 15,
+          "center near the maximum coordinate without adding endpoints");
+    Check(AnchorCenteredLeft(low, low + 2, 100, low, high) == low,
+          "clamp a centered position below the minimum coordinate");
+    Check(AnchorCenteredLeft(0, 2, high, low, low + 10) == low,
+          "right edge minus flyout width falls below the minimum coordinate");
+}
+
+void TestRevealClipDeferral() {
+    using DockPolicy::ShouldDeferClip;
+    Check(ShouldDeferClip(true, false), "keep a hidden taskbar unclipped");
+    Check(ShouldDeferClip(true, true), "defer clipping before native show");
+    Check(ShouldDeferClip(false, true), "defer clipping throughout reveal");
+    Check(!ShouldDeferClip(false, false),
+          "clip immediately after settle or when Motion is absent");
+}
+
+void TestRevealCurve() {
+    const auto& curve = MotionPolicy::kRevealCurve;
+    // Ordered control points from (0, 0) to (1, 1) guarantee monotonic
+    // time and progress across the entire cubic Bezier curve.
+    Check(0 < curve.x1 && curve.x1 <= curve.x2 && curve.x2 < 1,
+          "reveal time advances without reversal");
+    Check(0 < curve.y1 && curve.y1 <= curve.y2 && curve.y2 <= 1,
+          "reveal progress never reverses or overshoots");
+
+    // The initial tangent gives progress per unit of elapsed time.
+    // The previous curve started at 14 times the average speed.
+    Check(curve.y1 / curve.x1 < 5.0f, "limit initial reveal speed");
+    Check(curve.y2 == 1.0f, "reveal settles at zero speed");
+}
+
+void TestBalancedPopAmplitude() {
+    using namespace MotionPolicy;
+    const PopScale dock = BalancedPopAmplitude(794, 56, 56, 0.01);
+    const PopScale tray = BalancedPopAmplitude(284, 80, 56, 0.01);
+    constexpr double tolerance = 1e-6;
+    Check(std::abs(794.0 * dock.x - 3.64) < tolerance &&
+              std::abs(56.0 * dock.y - 1.008) < tolerance,
+          "dock expands by 3.64 x 1.008 DIP at 1%");
+    Check(std::abs(284.0 * tray.x - 3.64) < tolerance &&
+              std::abs(80.0 * tray.y - 1.008) < tolerance,
+          "tray uses the dock reference height for both axes");
+    Check(std::abs(794.0 * dock.x - 284.0 * tray.x) < tolerance,
+          "dock and tray expand equally in width");
+    Check(std::abs(56.0 * dock.y - 80.0 * tray.y) < tolerance,
+          "dock and tray expand equally in height");
+
+    const PopScale wide = BalancedPopAmplitude(1200, 56, 56, 0.01);
+    Check(wide.x < 0.005f && std::abs(1200.0 * wide.x - 3.64) < tolerance,
+          "adding icons does not stretch the pop on a wide dock");
+    const PopScale small = BalancedPopAmplitude(284, 80, 48, 0.005);
+    Check(std::abs(284.0 * small.x - 1.56) < tolerance &&
+              std::abs(80.0 * small.y - 0.432) < tolerance,
+          "preserve fractional expansion at a smaller height and amplitude");
+
+    Check(kMaxPopAxisAmplitude == 0.04f, "cap each pop axis at 4%");
+    const PopScale narrow = BalancedPopAmplitude(1, 80, 56, 0.01);
+    Check(narrow.x == kMaxPopAxisAmplitude &&
+              std::abs(80.0 * narrow.y - 1.008) < tolerance,
+          "tiny width clamps only horizontal expansion");
+    const PopScale shallow = BalancedPopAmplitude(284, 1, 56, 0.01);
+    Check(shallow.y == kMaxPopAxisAmplitude &&
+              std::abs(284.0 * shallow.x - 3.64) < tolerance,
+          "tiny height clamps only vertical expansion");
+
+    auto noPop = [](PopScale scale) {
+        return scale.x == 0.0f && scale.y == 0.0f;
+    };
+    constexpr double infinity = std::numeric_limits<double>::infinity();
+    constexpr double invalid[] = {0.0, -1.0, infinity, -infinity,
+                                  std::numeric_limits<double>::quiet_NaN()};
+    for (double value : invalid) {
+        Check(noPop(BalancedPopAmplitude(value, 80, 56, 0.01)),
+              "invalid part width disables pop");
+        Check(noPop(BalancedPopAmplitude(284, value, 56, 0.01)),
+              "invalid part height disables pop");
+        Check(noPop(BalancedPopAmplitude(284, 80, value, 0.01)),
+              "invalid reference height disables pop");
+        Check(noPop(BalancedPopAmplitude(284, 80, 56, value)),
+              "invalid amplitude disables pop");
+    }
+}
+
 void TestMotion() {
     using namespace MotionPolicy;
     Check(!ContentVisible(false, true, false), "normal hidden opacity");
@@ -157,7 +270,12 @@ void TestMotion() {
 int main() {
     TestRegionOwnership();
     TestIntegratedLayout();
+    TestAnchorCenteredLeft();
+    TestRevealClipDeferral();
+    TestRevealCurve();
+    TestBalancedPopAmplitude();
     TestMotion();
-    std::printf("PASS: %d checks across region, 26H2 layout and motion\n",
-                g_checks);
+    std::printf(
+        "PASS: %d checks across region, 26H2 layout, flyout and motion\n",
+        g_checks);
 }
