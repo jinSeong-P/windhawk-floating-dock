@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.0.12 / Motion 1.0.11 (Unreleased)
+
+- **Smoother reveal:** Motion uses `cubic-bezier(0.22,1,0.36,1)` to ease the
+  dock up from the bottom edge, including the approach to the Expressive
+  overshoot. The hide curve is unchanged. Motion sets the
+  base `Translation` before stopping an animation to prevent snapback.
+- **26H2 integrated tray (build 26300):** Helpers leaves the taskbar unclipped
+  while hidden or while Motion has set `FloatingDock.RevealAnimating.v1`. When
+  the reveal finishes, Motion clears the property and posts
+  `FloatingDock.RevealSettled.v1` so Helpers can apply the resting region and
+  refresh hot corners and flyout anchors immediately. Without Motion, Helpers
+  still applies the region on show.
+- **Quick Settings:** Only with `groupedDock` enabled, Explorer shares the
+  `ControlCenterButton` bounds (or the tray bounds if unavailable) through
+  `.fdshare`. Before first display, `ShellHost.exe` centers `ControlCenterWindow`
+  horizontally on that anchor, clamping its position to the monitor work area
+  while preserving Windows' Y coordinate and window size. The user32 placement
+  hooks target only this window in `ShellHost.exe`. Explorer and the hidden-icons
+  overflow panel have no placement hooks.
+- **Language picker / IME:** Pass the clicked language button's bounds to
+  `InputSwitch` as the anchor, including with left taskbar alignment. Keyboard
+  switching and other non-click paths keep Windows' behavior.
+
 ## 1.0.11 / Motion 1.0.10 (2026-12-14)
 
 - **26H2 submenu & flyout alignment:** Keep `Taskbar.TaskbarFrame` left-aligned

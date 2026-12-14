@@ -9,7 +9,7 @@ also protects OLED displays from burn-in.
 
 ![The floating dock sliding up from the bottom edge, popping slightly as it lands, then sliding back down until nothing is left on screen](docs/reveal.gif)
 
-Source versions · **Helpers 1.0.11** · **Motion 1.0.10** · Windows 11 · [Changelog](CHANGELOG.md) ·
+Source versions · **Helpers 1.0.12** · **Motion 1.0.11** · Windows 11 · [Changelog](CHANGELOG.md) ·
 [GPL-3.0](LICENSE)
 
 ## Contents
@@ -108,7 +108,7 @@ The project has three parts. You need all three for the floating dock.
 
 | Layout | Looks like | Styler preset | *Tray next to the dock* |
 | --- | --- | --- | --- |
-| **mac (26H2 integrated tray)** | Windows centers the frame containing both bars | `taskbar-styler-mac-26h2.json` | On |
+| **mac (26H2 integrated tray)** | Both bars are centered inside a left-aligned frame | `taskbar-styler-mac-26h2.json` | On |
 | **mac (separate tray)** | Dock and tray side by side, centered together | `taskbar-styler-mac.json` | On |
 | **left** | Dock at the left edge, tray at the right edge | `taskbar-styler-left.json` | Off |
 
@@ -124,8 +124,11 @@ To switch layouts later, repeat steps 3 and 5 with the other preset.
 
 On 26H2 with the integrated tray, leave Styler's `clickThroughTaskbar` off.
 Helpers uses the `FloatingDockHelpers.CenteredTray` tag on the dock background
-to identify the preset and set the clickable region. Keep `DockOffset` and
-`TrayGap` at zero. Styler controls the spacing inside the centered frame.
+to identify the preset and set the clickable region.
+The `taskbar-styler-mac-26h2.json` preset keeps `Taskbar.TaskbarFrame`
+left-aligned (`HorizontalAlignment=Left`, `Margin=0`). It centers the dock and
+tray together by calculating `DockOffset=max((DockContainerWidth-DockRepeaterWidth-6)/2,0)`.
+Keep this formula and leave `TrayGap` at zero.
 If you adjust `DockTopGap` or `DockBottomGap`, match the search icon's top
 and bottom margins to them.
 
@@ -136,6 +139,14 @@ and bottom margins to them.
 - **Switch panels with one click.** With Start open, clicking Search, Quick
   Settings, the clock (Notifications) or the hidden-icons arrow closes Start
   and opens the new panel.
+- **Quick Settings.** In the mac layout (`groupedDock`), Helpers centers
+  Quick Settings horizontally over its button before it opens.
+  If Helpers can't find `ControlCenterButton`, it
+  centers the panel over the tray. Windows' vertical position and panel size
+  stay the same.
+- **Language picker / IME.** Helpers anchors the picker to the language
+  button you click, even with left taskbar alignment. Keyboard shortcuts such as
+  Win+Space keep Windows' behavior.
 - **The dock stays while a panel is open.** Moving the mouse away doesn't
   close the panel or hide the dock.
 - **Close a panel** by clicking outside it or pressing **Esc**. The dock then
@@ -145,6 +156,9 @@ and bottom margins to them.
   closes only that menu.
 - **Hot corners:** while the dock is shown, click the bottom left corner for
   Start or the bottom right corner to show the desktop.
+- **Show the desktop while dragging a file.** Hold the file over the Show
+  Desktop button or the bottom right corner of the screen for 800 ms by
+  default. The desktop toggles once and you can keep dragging.
 
 Opening panels with keyboard shortcuts such as Win+A or Win+N uses Windows'
 own behavior, so the one-panel-at-a-time rule is not guaranteed there.
@@ -176,6 +190,7 @@ Open a mod in Windhawk and choose **Settings** to change these.
 | Tray next to the dock (macOS style) | Puts the tray next to the centered dock. Also sets Windows alignment to Center (on) or Left (off) | On |
 | Gap between dock and tray | Space in DIP for the mac layout with a separate tray | 8 |
 | Hot corners | Bottom left corner opens Start, bottom right shows the desktop | On |
+| Drag-hover Show desktop delay (ms) | How long to hold a dragged file over the Show Desktop button or bottom right corner (`dragHoverShowDesktopMs`). Set to 0 to disable | 800 ms |
 | Diagnostic trace file | Writes a log to `%TEMP%\floating-dock-helpers.log` | Off |
 
 ## Troubleshooting
@@ -244,10 +259,10 @@ Turn the option off afterwards.
 
 ## Known limitations
 
-- Verified on Windows 11 build 26200, on the primary monitor, with the taskbar
-  at the bottom. Other builds and multiple monitors have not been fully
-  tested. Hot corners, the whole-edge reveal and the mac layout apply to the
-  primary monitor.
+- Prior testing covered Windows 11 25H2 (build 26200) and 26H2 (build 26300)
+  with the taskbar at the bottom of the primary monitor. Other builds and
+  multi-monitor setups have not been fully tested. Hot corners, the whole-edge
+  reveal and the mac layout apply to the primary monitor.
 - The one-panel-at-a-time rule is verified for the dock buttons. Keyboard
   shortcuts use Windows' own behavior.
 - Battery or power savings have not been measured.
@@ -265,7 +280,10 @@ remain standalone. These tests do not load Explorer or exercise XAML.
 <summary><strong>What the mods change on your PC</strong></summary>
 
 - Both mods run inside `explorer.exe`. Floating Dock Helpers also runs in
-  `ShellHost.exe`, which shows Quick Settings, to handle Esc on its subpages.
+  `ShellHost.exe` to handle Esc on Quick Settings subpages and position
+  `ControlCenterWindow` before it appears. Only `ShellHost.exe` hooks user32
+  placement calls, and only for Quick Settings. Windows positions the
+  hidden-icons panel without placement hooks.
 - Floating Dock Helpers writes the Windows taskbar alignment setting
   (`TaskbarAl` under
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced`) when
@@ -282,6 +300,21 @@ remain standalone. These tests do not load Explorer or exercise XAML.
 - The slide animates the taskbar's own XAML content with the Composition API.
   The native window moves only while the content is off screen or
   transparent, so there are no flashes between the two.
+- Motion uses `cubic-bezier(0.22,1,0.36,1)` for a gentler start as the dock
+  rises from the bottom edge. This includes the approach to the overshoot
+  in the Expressive profile. The hide curve is unchanged. Motion sets the
+  underlying `Translation` before stopping the animation so the dock doesn't
+  briefly jump back to its starting position.
+- Helpers leaves the integrated tray and dock unclipped while the taskbar is
+  hidden or Motion has set `FloatingDock.RevealAnimating.v1` on the taskbar
+  window. When the reveal finishes, Motion clears the property and posts
+  `FloatingDock.RevealSettled.v1` to the taskbar's dispatch window. Helpers
+  then applies the resting window region and updates hot corners and flyout
+  anchors without waiting for the next poll. If hiding interrupts the reveal,
+  Motion clears the property without posting the message. While the hide
+  animation processes messages, `FloatingDock.HideAnimating.v1` keeps Helpers
+  from reapplying the clip. Without Motion, Helpers applies the region as
+  soon as the taskbar appears.
 - With a separate tray, Helpers moves both bars with a `RenderTransform`.
   After the transform renders, Helpers triggers a layout pass so Styler
   can measure the updated click-through region with `TransformToVisual`.
@@ -315,6 +348,12 @@ Patterns for intercepting `TrayUI::SlideWindow`, the auto-hide timers and
 retrieving the taskbar's XamlRoot are adapted from GPLv3 mods in
 [ramensoftware/windhawk-mods](https://github.com/ramensoftware/windhawk-mods).
 Thanks to m417z for Windhawk and Windows 11 Taskbar Styler.
+
+The tray code draws on [Taskbar multi-tray](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/taskbar-multi-tray.wh.cpp)
+by EDM115 and contributors (MIT). Thanks to @Bakuyuni for the patterns in
+[PR #3](https://github.com/jinSeong-P/windhawk-floating-dock/pull/3) for
+positioning Quick Settings in `ShellHost.exe` before display and anchoring
+`InputSwitch` to the clicked language button.
 
 ## License
 

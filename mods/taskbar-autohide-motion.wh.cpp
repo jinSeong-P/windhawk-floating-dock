@@ -2,7 +2,7 @@
 // @id              taskbar-autohide-motion
 // @name            Taskbar Auto-Hide Motion
 // @description     Smooth slide and pop for the auto-hidden Windows 11 taskbar, invisible while hidden (OLED friendly), revealed along the whole bottom edge
-// @version         1.0.10
+// @version         1.0.11
 // @author          jinSeong-P
 // @github          https://github.com/jinSeong-P
 // @homepage        https://github.com/jinSeong-P/windhawk-floating-dock
@@ -24,9 +24,9 @@ colors and hover effects are left alone, so it combines with
 Requires **Automatically hide the taskbar** to be on (Settings > Personalization
 > Taskbar > Taskbar behaviors).
 
-- **Consistent motion.** Reveal and hide are one pair of curves (Material 3
-  emphasized decelerate / accelerate) over the same distance, and a reveal
-  that interrupts a hide continues from where the taskbar is.
+- **Consistent motion.** The taskbar eases into place on reveal and
+  accelerates away on hide. If a reveal interrupts a hide, it continues
+  from the current position.
 - **Dock pop.** With the *Expressive scale* profile the dock and the system
   tray grow slightly as they land, following a SwiftUI-style spring.
 - **Invisible while hidden.** Windows keeps a 1-2 px strip of the hidden
@@ -50,13 +50,14 @@ floating, macOS-style dock.
 
 ## Compatibility
 
-- Tested on Windows 11 25H2 (build 26200) at 175% scaling. Other builds may
-  work; symbols that can't be found disable the matching feature only.
+- Prior testing covered Windows 11 25H2 (build 26200) at 175% scaling and
+  26H2 (build 26300) at 100%. Missing symbols disable only the features
+  that need them.
 - Bottom taskbar. The whole-edge reveal covers the primary monitor.
 
 ## Motion profiles
 
-- **Smooth**: emphasized decelerate on reveal, emphasized accelerate on hide.
+- **Smooth**: gradual deceleration on reveal, emphasized acceleration on hide.
 - **Expressive**: the reveal travels past its resting position by a few DIPs
   and settles back (the top edge is clipped for a moment unless there is room
   above the dock).
@@ -168,6 +169,15 @@ namespace numerics = winrt::Windows::Foundation::Numerics;
 
 // BEGIN PORTABLE POLICY
 namespace MotionPolicy {
+struct CubicBezier {
+    float x1;
+    float y1;
+    float x2;
+    float y2;
+};
+
+constexpr CubicBezier kRevealCurve{0.22f, 1.0f, 0.36f, 1.0f};
+
 constexpr bool ContentVisible(bool visible, bool fadeHidden, bool unloading) {
     return visible || !fadeHidden || unloading;
 }
@@ -234,6 +244,9 @@ constexpr int kUnhideRequestAttention = 17;
 
 using namespace ShellAbi;
 
+constexpr wchar_t kRevealAnimatingProperty[] =
+    L"FloatingDock.RevealAnimating.v1";
+constexpr wchar_t kHideAnimatingProperty[] = L"FloatingDock.HideAnimating.v1";
 constexpr wchar_t kPanelHoldProperty[] = L"FloatingDock.PanelHold.v1";
 constexpr wchar_t kPanelEpochProperty[] = L"FloatingDock.PanelEpoch.v1";
 constexpr wchar_t kPanelBridgeReadyProperty[] =
@@ -251,15 +264,10 @@ constexpr int kSpringSampleStepMs = 2;
 constexpr int kMaxSpringDurationMs = 2000;
 constexpr int kMinSpringDurationMs = 100;
 
-struct CubicBezier {
-    float x1;
-    float y1;
-    float x2;
-    float y2;
-};
+using MotionPolicy::CubicBezier;
+using MotionPolicy::kRevealCurve;
 
-// Material 3 emphasized decelerate / accelerate.
-constexpr CubicBezier kRevealCurve{0.05f, 0.7f, 0.1f, 1.0f};
+// Material 3 emphasized accelerate.
 constexpr CubicBezier kHideCurve{0.3f, 0.0f, 0.8f, 0.15f};
 
 // Expressive reveal: decelerate past the resting position, then settle back
@@ -1308,6 +1316,12 @@ struct SyncHideGuard {
         g_syncHide.active = true;
         g_syncHide.hWnd = hWnd;
         g_syncHide.generation = Generation(hWnd);
+        // When Motion is the outer hook, Helpers sees the native hide only
+        // after this message pump. Keep its poll from clipping a reversal.
+        if (!SetPropW(hWnd, kHideAnimatingProperty,
+                      reinterpret_cast<HANDLE>(1))) {
+            Trace(L"hide marker unavailable (%lu)", GetLastError());
+        }
     }
 
     SyncHideGuard(SyncHideGuard const&) = delete;
@@ -1320,6 +1334,9 @@ struct SyncHideGuard {
     SyncHideState Release() {
         SyncHideState state = g_syncHide;
         g_syncHide = {};
+        if (state.active && state.generation == Generation(state.hWnd)) {
+            RemovePropW(state.hWnd, kHideAnimatingProperty);
+        }
         return state;
     }
 };
@@ -1391,51 +1408,87 @@ std::optional<PendingKind> PendingKindFor(HWND hWnd) {
     return it->second.kind;
 }
 
-void StopPendingAnimations(PendingAnimation const& pending) {
+// A window generation can contain several nested slides. Never let the
+// outer call settle, stop or clear a newer slide on the same HWND.
+thread_local std::unordered_map<HWND, UINT_PTR> g_slideIds;
+
+bool CurrentSlide(HWND window, UINT_PTR generation, UINT_PTR slideId) {
+    auto it = g_slideIds.find(window);
+    return generation && generation == Generation(window) &&
+           it != g_slideIds.end() && it->second == slideId;
+}
+
+void StopTranslation(UIElement const& element,
+                     composition::CompositionAnimation const& animation,
+                     numerics::float3 base) {
+    try {
+        element.Translation(base);
+        StopAnimation(element, animation);
+    } catch (...) {
+        Trace(L"animation target detached");
+    }
+}
+
+void CancelPendingAnimation(HWND window, numerics::float3 base = {}) {
+    auto it = g_pendingAnimations.find(window);
+    if (it == g_pendingAnimations.end()) {
+        return;
+    }
+    PendingAnimation pending = std::move(it->second);
+    g_pendingAnimations.erase(it);
+    if (pending.timerId) {
+        KillTimer(window, pending.timerId);
+    }
+
+    // Stopping exposes the base translation, which was nudged off screen
+    // to start the animation. On reversal use the sampled position instead.
     try {
         if (auto element = pending.element.get()) {
-            StopAnimation(element, pending.translation);
+            StopTranslation(element, pending.translation, base);
         }
     } catch (...) {
         Trace(L"animation target no longer available");
     }
 }
 
-// Removes the pending entry. With stopAnimations the running animations are
-// detached (leaving their current values); otherwise they keep running so
-// new ones can continue from the rendered values.
-void CancelPendingAnimation(HWND hWnd, bool stopAnimations) {
-    auto it = g_pendingAnimations.find(hWnd);
-    if (it == g_pendingAnimations.end()) {
-        return;
-    }
-
-    PendingAnimation pending = std::move(it->second);
-    g_pendingAnimations.erase(it);
-
-    if (pending.timerId) {
-        KillTimer(hWnd, pending.timerId);
-    }
-
-    if (stopAnimations) {
-        StopPendingAnimations(pending);
-    }
+UINT_PTR BeginSlide(HWND window, numerics::float3 base) {
+    const UINT_PTR slideId = NextId();
+    g_slideIds[window] = slideId;
+    RemovePropW(window, kRevealAnimatingProperty);
+    CancelPendingAnimation(window, base);
+    return slideId;
 }
 
-bool SchedulePending(PendingAnimation pending, int delayMs) {
-    if (!pending.generation || pending.generation != Generation(pending.hWnd) ||
-        g_unloading || g_pendingAnimations.contains(pending.hWnd)) {
-        return false;
+void FinishReveal(HWND window, UINT_PTR slideId) {
+    auto it = g_pendingAnimations.find(window);
+    if (it == g_pendingAnimations.end() ||
+        it->second.kind != PendingKind::RevealSettle ||
+        !CurrentSlide(window, it->second.generation, slideId)) {
+        return;
     }
-    UINT_PTR timerId =
-        SetTimer(pending.hWnd, NextId(), static_cast<UINT>(delayMs), nullptr);
-    if (!timerId) {
-        return false;
+    const auto generation = it->second.generation;
+    auto element = it->second.element;
+    CancelPendingAnimation(window);
+    if (!CurrentSlide(window, generation, slideId)) {
+        return;
     }
-
-    pending.timerId = timerId;
-    g_pendingAnimations[pending.hWnd] = std::move(pending);
-    return true;
+    try {
+        SetRestingState(window, element.get(), true);
+    } catch (...) {
+        Trace(L"reveal target no longer available");
+    }
+    if (!CurrentSlide(window, generation, slideId)) {
+        return;
+    }
+    RemovePropW(window, kRevealAnimatingProperty);
+    if (!g_unloading) {
+        static const UINT settled =
+            RegisterWindowMessageW(L"FloatingDock.RevealSettled.v1");
+        if (!settled ||
+            !PostMessageW(GetTaskbarDispatchWindow(window), settled, 0, 0)) {
+            Trace(L"reveal settle notification failed (%lu)", GetLastError());
+        }
+    }
 }
 
 bool AnimationTimerProc(HWND window, UINT_PTR idEvent) {
@@ -1444,17 +1497,11 @@ bool AnimationTimerProc(HWND window, UINT_PTR idEvent) {
         it->second.generation != Generation(window)) {
         return false;
     }
-    KillTimer(window, idEvent);
-    PendingAnimation pending = std::move(it->second);
-    g_pendingAnimations.erase(it);
-    StopPendingAnimations(pending);
-    if (!g_unloading && pending.generation == Generation(window)) {
-        try {
-            SetRestingState(window, pending.element.get(), true);
-        } catch (...) {
-            Trace(L"reveal target no longer available");
-        }
+    auto slide = g_slideIds.find(window);
+    if (slide == g_slideIds.end()) {
+        return false;
     }
+    FinishReveal(window, slide->second);
     return true;
 }
 
@@ -1466,9 +1513,12 @@ void SlideNative(void* pThis,
                  bool animate,
                  UIElement const& element) {
     const UINT_PTR generation = Generation(hWnd);
-    CancelPendingAnimation(hWnd, true);
+    const UINT_PTR slideId = BeginSlide(hWnd, {});
+    if (!CurrentSlide(hWnd, generation, slideId)) {
+        return;
+    }
     TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, show, animate);
-    if (generation && Generation(hWnd) == generation) {
+    if (CurrentSlide(hWnd, generation, slideId)) {
         SetRestingState(hWnd, element, show);
     }
 }
@@ -1507,7 +1557,10 @@ void Reveal(void* pThis,
         };
     }
 
-    CancelPendingAnimation(hWnd, true);
+    const UINT_PTR slideId = BeginSlide(hWnd, from);
+    if (!CurrentSlide(hWnd, generation, slideId)) {
+        return;
+    }
 
     Motion motion{from,
                   {0.0f, 0.0f, 0.0f},
@@ -1530,11 +1583,30 @@ void Reveal(void* pThis,
     }
 
     auto translation = AnimateTranslation(hWnd, element, motion);
+    if (!CurrentSlide(hWnd, generation, slideId)) {
+        // A nested slide owns the same Translation property. Only detach
+        // here if the window was torn down during StartAnimation.
+        if (!Generation(hWnd)) {
+            StopTranslation(element, translation, {});
+        }
+        return;
+    }
     if (!translation) {
         SlideNative(pThis, hWnd, rect, monitor, true, true, element);
         return;
     }
     RecordSegment(hWnd, motion);
+    g_pendingAnimations[hWnd] = PendingAnimation{
+        PendingKind::RevealSettle, 0,           hWnd,
+        winrt::make_weak(element), translation, generation,
+    };
+    // Publish before the native handoff. It can pump messages, including a
+    // hide that completes synchronously and leaves no pending entry behind.
+    if (!g_unloading && !SetPropW(hWnd, kRevealAnimatingProperty,
+                                  reinterpret_cast<HANDLE>(1))) {
+        Trace(L"reveal marker unavailable (%lu)", GetLastError());
+    }
+
     int durationMs = motion.durationMs;
 
     // Expressive scale: the slide lands exactly, and the dock pops as it
@@ -1546,29 +1618,46 @@ void Reveal(void* pThis,
     // The opacity change and the translation are committed in the same XAML
     // frame, so the content either stays transparent or starts at the hidden
     // offset, whichever frame the HWND move below is composed in.
-    if (!generation || generation != Generation(hWnd)) {
-        StopAnimation(element, translation);
+    if (!CurrentSlide(hWnd, generation, slideId)) {
         return;
     }
     SetContentOpacity(element, true);
-
-    // Commit Explorer's visible state and HWND rect without the native slide.
-    TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, true, false);
-    if (g_unloading || generation != Generation(hWnd) ||
-        g_pendingAnimations.contains(hWnd)) {
-        StopAnimation(element, translation);
+    if (!CurrentSlide(hWnd, generation, slideId)) {
         return;
     }
 
-    PendingAnimation pending{
-        PendingKind::RevealSettle, 0,           hWnd,
-        winrt::make_weak(element), translation, generation,
-    };
+    TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, true, false);
+    if (!CurrentSlide(hWnd, generation, slideId)) {
+        return;
+    }
 
-    if (!SchedulePending(std::move(pending),
-                         durationMs + kRevealSettlePaddingMs)) {
-        StopAnimation(element, translation);
-        SetRestingState(hWnd, element, true);
+    const int delay = durationMs + kRevealSettlePaddingMs;
+    UINT_PTR timer = 0;
+    if (!g_unloading) {
+        timer = SetTimer(hWnd, NextId(), static_cast<UINT>(delay), nullptr);
+    }
+    auto it = g_pendingAnimations.find(hWnd);
+    if (!CurrentSlide(hWnd, generation, slideId)) {
+        if (timer) {
+            KillTimer(hWnd, timer);
+        }
+        return;
+    }
+    if (it == g_pendingAnimations.end()) {
+        if (timer) {
+            KillTimer(hWnd, timer);
+        }
+        RemovePropW(hWnd, kRevealAnimatingProperty);
+        return;
+    }
+    if (timer && !g_unloading) {
+        it->second.timerId = timer;
+    } else {
+        if (timer) {
+            KillTimer(hWnd, timer);
+        }
+        // No callback will arrive. Land now and release the clip hold.
+        FinishReveal(hWnd, slideId);
     }
 
     Trace(L"reveal %dms from=(%.1f,%.1f)%s", durationMs, from.x, from.y,
@@ -1591,8 +1680,14 @@ void Hide(void* pThis,
     // Continue from the rendered values (reversing a reveal, or a repeated
     // hide call).
     const numerics::float3 from = RenderedTranslation(hWnd);
-    CancelPendingAnimation(hWnd, true);
+    const UINT_PTR slideId = BeginSlide(hWnd, from);
+    if (!CurrentSlide(hWnd, generation, slideId)) {
+        return;
+    }
     StopScalePop(hWnd);
+    if (!CurrentSlide(hWnd, generation, slideId)) {
+        return;
+    }
 
     const numerics::float3 hiddenOffset{
         static_cast<float>((rect->left - currentRect.left) /
@@ -1607,6 +1702,14 @@ void Hide(void* pThis,
     const Motion motion{from, hiddenOffset, durationMs, kHideCurve,
                         std::nullopt};
     auto translation = AnimateTranslation(hWnd, element, motion);
+    if (!CurrentSlide(hWnd, generation, slideId)) {
+        // A nested slide owns the same Translation property. Only detach
+        // here if the window was torn down during StartAnimation.
+        if (!Generation(hWnd)) {
+            StopTranslation(element, translation, {});
+        }
+        return;
+    }
     if (!translation) {
         SlideNative(pThis, hWnd, rect, monitor, false, true, element);
         return;
@@ -1619,8 +1722,7 @@ void Hide(void* pThis,
     // the compositor, independent of this thread; keep pumping messages until
     // the full duration has elapsed so XAML and Explorer stay responsive.
     const ULONGLONG start = GetTickCount64();
-    if (!generation || generation != Generation(hWnd)) {
-        StopAnimation(element, translation);
+    if (!CurrentSlide(hWnd, generation, slideId)) {
         return;
     }
     g_pendingAnimations[hWnd] = PendingAnimation{
@@ -1632,8 +1734,7 @@ void Hide(void* pThis,
     // subscribing a stack-capturing Rendering delegate across a nested pump.
     auto waitResult = WaitForHideAnimation(start, durationMs);
     {
-        if (generation != Generation(hWnd)) {
-            StopAnimation(element, translation);
+        if (!CurrentSlide(hWnd, generation, slideId)) {
             return;
         }
 
@@ -1668,12 +1769,12 @@ void Hide(void* pThis,
     // The content is at the hidden offset, where only the thin strip is on
     // screen. Hide it and reset the translation in the same XAML frame, then
     // move the HWND to Windows' hidden rect.
-    CancelPendingAnimation(hWnd, true);
-    if (generation != Generation(hWnd)) {
+    CancelPendingAnimation(hWnd, hiddenOffset);
+    if (!CurrentSlide(hWnd, generation, slideId)) {
         return;
     }
     SetRestingState(hWnd, element, g_unloading.load());
-    if (generation != Generation(hWnd)) {
+    if (!CurrentSlide(hWnd, generation, slideId)) {
         return;
     }
     TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, false, false);
@@ -2499,12 +2600,12 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
         return;
     }
     if (!OwnsWindow(GetTaskbarDispatchWindow(hWnd))) {
-        TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, show, animate);
+        SlideNative(pThis, hWnd, rect, monitor, show, animate, nullptr);
         return;
     }
     RECT currentRect{};
     if (!GetWindowRect(hWnd, &currentRect)) {
-        TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, show, animate);
+        SlideNative(pThis, hWnd, rect, monitor, show, animate, nullptr);
         return;
     }
     if (g_settings.traceToFile) {
@@ -2538,8 +2639,7 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
     MotionTarget target = GetTaskbarMotionTarget(hWnd);
     if (!target) {
         Trace(L"-> native: no motion target (%s)", g_targetFailure);
-        CancelPendingAnimation(hWnd, false);
-        TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, show, animate);
+        SlideNative(pThis, hWnd, rect, monitor, show, animate, nullptr);
         return;
     }
 
@@ -2932,6 +3032,10 @@ void ApplyInitialStateOnUiThread(HWND hWnd) {
         return;
     }
 
+    if (!g_slideIds.contains(hWnd)) {
+        RemovePropW(hWnd, kRevealAnimatingProperty);
+        RemovePropW(hWnd, kHideAnimatingProperty);
+    }
     if (IsPrimaryTaskbarWindow(hWnd)) {
         // Drop any readiness marker left by an interrupted prior load. The
         // WndProc hook republishes it only after discovering this TrayUI.
@@ -2970,6 +3074,9 @@ void CleanupWindow(HWND window, UINT_PTR generation, bool destroying) {
     }
     // Keep a tombstone during COM calls so nested messages cannot reattach.
     g_generations[window] = 0;
+    RemovePropW(window, kRevealAnimatingProperty);
+    RemovePropW(window, kHideAnimatingProperty);
+    g_slideIds.erase(window);
     const bool removed =
         RemoveWindowSubclass(window, MotionSubclass, generation);
     if (!removed && !destroying) {
@@ -2987,7 +3094,7 @@ void CleanupWindow(HWND window, UINT_PTR generation, bool destroying) {
         g_syncHide.revealRequested = false;
         g_syncHide.trayUi = nullptr;
     }
-    CancelPendingAnimation(window, true);
+    CancelPendingAnimation(window);
     StopScalePop(window);
     if (!destroying && OwnsWindow(GetTaskbarDispatchWindow(window))) {
         if (auto target = GetTaskbarMotionTarget(window)) {
