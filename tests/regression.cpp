@@ -1,0 +1,163 @@
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <optional>
+
+#include "policies.h"
+
+namespace {
+
+int g_checks = 0;
+
+void Check(bool passed, const char* description) {
+    if (!passed) {
+        std::fprintf(stderr, "FAIL: %s\n", description);
+        std::exit(EXIT_FAILURE);
+    }
+    ++g_checks;
+}
+
+void TestRegionOwnership() {
+    using namespace DockPolicy;
+    // Integer ids stand in for region shapes, with zero meaning absent.
+    constexpr int original = 1;
+    constexpr int a = 2;
+    constexpr int b = 3;
+    constexpr int c = 4;
+    auto equal = [](int left, int right) {
+        return left == right;
+    };
+    auto step = [&](std::optional<int> current, int applied, int candidate) {
+        auto owner = IdentifyOwner(original, applied, current, equal);
+        return DecideRegion(owner,
+                            equal(applied ? applied : original, candidate));
+    };
+    Check(step(original, 0, a) == Action::Apply, "original to A");
+    Check(step(a, a, b) == Action::Apply, "current and applied A, candidate B");
+    Check(step(b, b, b) == Action::Skip, "skip duplicate B");
+    Check(step(c, b, a) == Action::Yield, "preserve external C");
+    Check(step(c, b, b) == Action::Yield,
+          "external C when B is requested again");
+    Check(step(c, 0, b) == Action::Yield, "external C installed while hidden");
+    Check(step(0, b, a) == Action::Yield, "confirmed removal while applied");
+    Check(step(0, 0, b) == Action::Yield,
+          "confirmed removal of nonempty baseline");
+    Check(step(std::nullopt, b, a) == Action::Retry,
+          "inconclusive read while applied");
+    Check(!RetainAfterRestore(
+              IdentifyOwner(original, b, std::optional{0}, equal), false),
+          "confirmed removal ends a pending restore");
+    Check(RetainAfterRestore(
+              IdentifyOwner(original, b, std::optional<int>{}, equal), false),
+          "inconclusive read keeps a pending restore");
+    Check(IdentifyOwner(0, 0, std::optional{0}, equal) == Ownership::Original,
+          "unclipped baseline");
+    Check(IdentifyOwner(0, 0, std::optional{c}, equal) == Ownership::External,
+          "new external clip");
+    Check(DecideRegion(Ownership::Unknown, false) == Action::Retry,
+          "query failure cannot authorize a write");
+    Check(RetainAfterRestore(Ownership::Unknown, false),
+          "retain backup until ownership can be checked");
+    Check(RetainAfterRestore(Ownership::Ours, false),
+          "failed restore preserves original");
+    Check(!RetainAfterRestore(Ownership::Ours, true),
+          "successful retry clears pending restoration");
+    Check(!RetainAfterRestore(Ownership::External, false),
+          "do not schedule a restore over an external region");
+}
+
+// 26300.10251, 2560 x 72 bridge, scale 1.0. The tray's decorative border
+// extends above the viewport and slightly across the dock's outer edge.
+void TestIntegratedLayout() {
+    using namespace DockPolicy;
+    constexpr Rect viewport{0, 0, 2560, 72};
+    constexpr Rect dock{776, 4, 1517, 60};
+    constexpr Rect tray{1513, -8, 1797, 72};
+    const bool initial = ValidLayout(0, 0, dock, tray, viewport, true, 1525);
+    const bool normal = ValidLayout(1015, 72, dock, tray, viewport, true, 1525);
+    const bool nested = ValidLayout(2324, 72, {121, 4, 2209, 60},
+                                    {858, -8, 1142, 72}, viewport, true, 870);
+    Check(!initial, "unmeasured 0x0 TaskbarFrame");
+    Check(normal, "normal -4 px outer gap");
+    Check(!ValidLayout(1015, 72, dock, tray, viewport, true, 1513),
+          "same outer gap with no decorative inset overlaps real content");
+    Check(ValidLayout(1015, 72, {776, 4, 1521, 60}, tray, viewport, true, 1525),
+          "measured border permits a wider decorative overlap");
+    Check(!nested, "tray fully inside an anomalous 2324 DIP frame");
+    Check(ValidLayout(1015, 72, {771, 4, 1519, 61}, tray, viewport, true, 1525),
+          "observed -6 px outer gap");
+    Check(!ValidLayout(1015, 72, dock, tray, viewport, false, 1525),
+          "mixed generations");
+    Check(!ValidLayout(1015, 72, dock, tray, {0, 0, 1500, 72}, true, 1525),
+          "tray outside the monitor");
+    Check(!ValidLayout(1015, 72, dock, {1513, 61, 1797, 72}, viewport, true,
+                       1525),
+          "vertically disjoint");
+    Check(
+        !ValidLayout(1015, 72, dock, {1513, 0, 1513, 72}, viewport, true, 1525),
+        "empty tray");
+    Check(!ValidLayout(std::numeric_limits<double>::infinity(), 72, dock, tray,
+                       viewport, true, 1525),
+          "infinite root");
+    Rect broken = dock;
+    broken.right = std::numeric_limits<double>::quiet_NaN();
+    Check(!ValidLayout(1015, 72, broken, tray, viewport, true, 1525),
+          "NaN bound");
+
+    Recovery recovery;
+    Check(AcceptSample(recovery, normal, 1), "initial valid clip");
+    Check(!AcceptSample(recovery, nested, 2), "drop stale clip immediately");
+    for (unsigned tick = 3; tick < 11; ++tick) {
+        Check(!AcceptSample(recovery, tick % 2 ? normal : initial, tick),
+              "alternating measurements must not reapply a stale clip");
+    }
+    Check(!AcceptSample(recovery, normal, 11), "first stable observation");
+    Check(!AcceptSample(recovery, normal, 11), "same-tick reentrancy");
+    Check(AcceptSample(recovery, normal, 12), "recover after two valid ticks");
+}
+
+void TestMotion() {
+    using namespace MotionPolicy;
+    Check(!ContentVisible(false, true, false), "normal hidden opacity");
+    Check(ContentVisible(false, true, true),
+          "unload during hide restores opacity");
+    Check(ContentVisible(false, false, false), "hidden fade disabled");
+    Check(ContentVisible(true, true, false), "revealed taskbar");
+    Check(!RequestEdge(true, false, true, false), "fullscreen");
+    Check(!RequestEdge(true, true, false, false), "native shell edge");
+    Check(RequestEdge(true, false, false, false), "fullscreen exited at edge");
+    Check(!RequestEdge(true, false, false, true), "no duplicate reveal");
+    Check(!RequestEdge(false, false, false, false), "cursor off edge");
+
+    constexpr Identity pending{42, 7, 3, 99};
+    Check(CanDeliver(pending, pending, false), "current request");
+    Check(!CanDeliver(pending, pending, true), "discard during unload");
+    Check(!CanDeliver(pending, {43, 7, 3, 99}, false), "replaced window");
+    Check(!CanDeliver(pending, {42, 8, 3, 99}, false), "wrong thread");
+    Check(!CanDeliver(pending, {42, 7, 4, 99}, false), "reused HWND");
+    Check(!CanDeliver(pending, {42, 7, 3, 100}, false), "replaced TrayUI");
+    Check(!CanDeliver({}, {}, false), "missing identity");
+
+    GroupMatch burst;
+    Check(!burst.Suppress(1, true), "unknown group");
+    burst.Observe(1);
+    Check(!burst.Suppress(1, false), "first reveal");
+    Check(!burst.Suppress(2, true), "other group");
+    Check(burst.Suppress(1, true), "expired repeat");
+    burst.Observe(2);
+    Check(!burst.Suppress(2, true), "interleaved groups");
+    burst.Observe(1);
+    Check(!burst.Suppress(1, true), "ambiguity persists until reset");
+}
+
+}  // namespace
+
+int main() {
+    TestRegionOwnership();
+    TestIntegratedLayout();
+    TestMotion();
+    std::printf("PASS: %d checks across region, 26H2 layout and motion\n",
+                g_checks);
+}

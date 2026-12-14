@@ -9,7 +9,7 @@ also protects OLED displays from burn-in.
 
 ![The floating dock sliding up from the bottom edge, popping slightly as it lands, then sliding back down until nothing is left on screen](docs/reveal.gif)
 
-Current version: **1.0.9** · Windows 11 · [Changelog](CHANGELOG.md) ·
+Source versions · **Helpers 1.0.11** · **Motion 1.0.10** · Windows 11 · [Changelog](CHANGELOG.md) ·
 [GPL-3.0](LICENSE)
 
 ## Contents
@@ -108,7 +108,8 @@ The project has three parts. You need all three for the floating dock.
 
 | Layout | Looks like | Styler preset | *Tray next to the dock* |
 | --- | --- | --- | --- |
-| **mac** | Dock and tray side by side, centered together | `taskbar-styler-mac.json` | On |
+| **mac (26H2 integrated tray)** | Windows centers the frame containing both bars | `taskbar-styler-mac-26h2.json` | On |
+| **mac (separate tray)** | Dock and tray side by side, centered together | `taskbar-styler-mac.json` | On |
 | **left** | Dock at the left edge, tray at the right edge | `taskbar-styler-left.json` | Off |
 
 **mac**
@@ -120,8 +121,13 @@ The project has three parts. You need all three for the floating dock.
 ![left layout: app icons in a rounded bar at the left edge and the system tray in a rounded bar at the right edge](docs/layout-left.png)
 
 To switch layouts later, repeat steps 3 and 5 with the other preset.
-Both presets fix the padding inside the Start button, so the change applies
-right away without signing out.
+
+On 26H2 with the integrated tray, leave Styler's `clickThroughTaskbar` off.
+Helpers uses the `FloatingDockHelpers.CenteredTray` tag on the dock background
+to identify the preset and set the clickable region. Keep `DockOffset` and
+`TrayGap` at zero. Styler controls the spacing inside the centered frame.
+If you adjust `DockTopGap` or `DockBottomGap`, match the search icon's top
+and bottom margins to them.
 
 ## Using the dock
 
@@ -168,7 +174,7 @@ Open a mod in Windhawk and choose **Settings** to change these.
 | Setting | What it does | Default |
 | --- | --- | --- |
 | Tray next to the dock (macOS style) | Puts the tray next to the centered dock. Also sets Windows alignment to Center (on) or Left (off) | On |
-| Gap between dock and tray | Space between the two bars, in DIP | 8 |
+| Gap between dock and tray | Space in DIP for the mac layout with a separate tray | 8 |
 | Hot corners | Bottom left corner opens Start, bottom right shows the desktop | On |
 | Diagnostic trace file | Writes a log to `%TEMP%\floating-dock-helpers.log` | Off |
 
@@ -248,6 +254,13 @@ Turn the option off afterwards.
 
 ## For developers
 
+Run `python -B tests/run.py` with Python 3.10+ and a C++17 compiler.
+The runner uses Windhawk's bundled Clang on Windows when available and
+`g++` otherwise. Set `CXX` to select a different compiler. It checks the
+four presets and runs the region, layout, hide and notification policies
+directly from both mod sources in a temporary build directory. The mods
+remain standalone. These tests do not load Explorer or exercise XAML.
+
 <details>
 <summary><strong>What the mods change on your PC</strong></summary>
 
@@ -269,11 +282,11 @@ Turn the option off afterwards.
 - The slide animates the taskbar's own XAML content with the Composition API.
   The native window moves only while the content is off screen or
   transparent, so there are no flashes between the two.
-- Taskbar Styler re-applies the margins and alignment it styles, so the mac
-  layout moves the dock and the tray with a RenderTransform. Styler's
-  click-through region is measured with `TransformToVisual`, which sees a new
-  transform only after it has been rendered; the helpers wait for that and
-  then trigger a layout pass so the region never cuts the dock.
+- With a separate tray, Helpers moves both bars with a `RenderTransform`.
+  After the transform renders, Helpers triggers a layout pass so Styler
+  can measure the updated click-through region with `TransformToVisual`.
+  With an integrated tray, Helpers measures both bars in the same frame
+  and updates the window region when their bounds change.
 - The whole-edge reveal calls Windows' own `TrayUI::Unhide` with the arguments
   of a mouse reveal when the cursor rests on the bottom edge outside the
   click-through region.

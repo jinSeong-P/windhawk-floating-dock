@@ -2,14 +2,14 @@
 // @id              taskbar-autohide-motion
 // @name            Taskbar Auto-Hide Motion
 // @description     Smooth slide and pop for the auto-hidden Windows 11 taskbar, invisible while hidden (OLED friendly), revealed along the whole bottom edge
-// @version         1.0.9
+// @version         1.0.10
 // @author          jinSeong-P
 // @github          https://github.com/jinSeong-P
 // @homepage        https://github.com/jinSeong-P/windhawk-floating-dock
 // @license         GPL-3.0
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lole32 -loleaut32 -lruntimeobject -lgdi32
+// @compilerOptions -lole32 -loleaut32 -lruntimeobject -lgdi32 -lcomctl32
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -134,8 +134,10 @@ Windhawk taskbar mods in the official ramensoftware/windhawk-mods repository.
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
+#include <cstdint>
 #include <initializer_list>
 #include <iterator>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <unordered_map>
@@ -164,11 +166,73 @@ namespace composition = winrt::Windows::UI::Composition;
 namespace hosting = winrt::Windows::UI::Xaml::Hosting;
 namespace numerics = winrt::Windows::Foundation::Numerics;
 
+// BEGIN PORTABLE POLICY
+namespace MotionPolicy {
+constexpr bool ContentVisible(bool visible, bool fadeHidden, bool unloading) {
+    return visible || !fadeHidden || unloading;
+}
+
+constexpr bool RequestEdge(bool onEdge,
+                           bool shellArea,
+                           bool fullScreen,
+                           bool alreadyRequested) {
+    return onEdge && !shellArea && !fullScreen && !alreadyRequested;
+}
+
+struct Identity {
+    std::uintptr_t window = 0;
+    std::uint32_t thread = 0;
+    std::uintptr_t generation = 0;
+    std::uintptr_t tray = 0;
+
+    constexpr bool operator==(Identity const& other) const {
+        return window == other.window && thread == other.thread &&
+               generation == other.generation && tray == other.tray;
+    }
+};
+
+constexpr bool CanDeliver(Identity pending, Identity current, bool unloading) {
+    return !unloading && pending.window && pending.thread &&
+           pending.generation && pending.tray && pending == current;
+}
+
+// Only suppress a repeat if a single known group stayed flashing throughout
+// the coalescing interval. A second group makes the untagged request ambiguous.
+struct GroupMatch {
+    std::uintptr_t group = 0;
+    bool ambiguous = false;
+
+    constexpr void Observe(std::uintptr_t candidate) {
+        if (!candidate || (group && group != candidate)) {
+            ambiguous = true;
+        }
+        group = candidate;
+    }
+
+    constexpr bool Suppress(std::uintptr_t activeGroup, bool expired) const {
+        return group && !ambiguous && group == activeGroup && expired;
+    }
+};
+}  // namespace MotionPolicy
+
+// END PORTABLE POLICY
+
 namespace {
 
+namespace ShellAbi {
+constexpr int kTaskBandSearchSlots = 20;
+constexpr size_t kMaxVtableSlots = 1024;
+constexpr int kFirstInterfaceOffset = -0x20;
+constexpr int kLastInterfaceOffset = 0x40;
 // TrayUI auto-hide timer ids on Shell_TrayWnd / Shell_SecondaryTrayWnd.
 constexpr UINT_PTR kTrayUITimerHide = 2;
 constexpr UINT_PTR kTrayUITimerUnhide = 3;
+constexpr int kUnhideFlagsNone = 0;
+constexpr int kUnhideRequestMouse = 15;
+constexpr int kUnhideRequestAttention = 17;
+}  // namespace ShellAbi
+
+using namespace ShellAbi;
 
 constexpr wchar_t kPanelHoldProperty[] = L"FloatingDock.PanelHold.v1";
 constexpr wchar_t kPanelEpochProperty[] = L"FloatingDock.PanelEpoch.v1";
@@ -182,9 +246,10 @@ constexpr wchar_t kPanelSessionClosedMessageName[] =
 // hideDelayMs=0 keeps Windows' default auto-hide delay, approximately 500ms.
 constexpr UINT kDefaultNativeHideDelayMs = 500;
 
-// Delay between committing the hidden HWND position and resetting the
-// translation, so the two never land in the same compositor frame.
-constexpr int kHideCleanupMs = 40;
+constexpr int kRevealSettlePaddingMs = 32;
+constexpr int kSpringSampleStepMs = 2;
+constexpr int kMaxSpringDurationMs = 2000;
+constexpr int kMinSpringDurationMs = 100;
 
 struct CubicBezier {
     float x1;
@@ -231,6 +296,72 @@ struct Settings {
 
 Settings g_settings;
 std::atomic<bool> g_unloading{false};
+
+struct Capabilities {
+    std::atomic<bool> primaryMotion{false};
+    std::atomic<bool> secondaryMotion{false};
+    std::atomic<bool> edge{false};
+    std::atomic<bool> panel{false};
+    std::atomic<bool> attention{false};
+    std::atomic<bool> delays{false};
+};
+
+Capabilities g_ready;
+
+// The registry contains only plain identities. XAML and timers stay on the
+// owning UI thread. Never hold this lock across window dispatch or COM calls.
+struct WindowOwner {
+    DWORD thread;
+    UINT_PTR generation;
+};
+
+std::mutex g_ownerMutex;
+std::unordered_map<HWND, WindowOwner> g_owners;
+std::atomic<UINT_PTR> g_nextId{0};
+thread_local std::unordered_map<HWND, UINT_PTR> g_generations;
+
+UINT_PTR NextId() {
+    return reinterpret_cast<UINT_PTR>(&g_nextId) + ++g_nextId;
+}
+
+UINT_PTR Generation(HWND window) {
+    auto it = g_generations.find(window);
+    return it == g_generations.end() ? 0 : it->second;
+}
+
+LRESULT
+CALLBACK MotionSubclass(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+void CleanupWindow(HWND window, UINT_PTR generation, bool destroying);
+
+bool OwnsWindow(HWND window) {
+    DWORD pid = 0;
+    DWORD thread = GetWindowThreadProcessId(window, &pid);
+    return thread == GetCurrentThreadId() && pid == GetCurrentProcessId();
+}
+
+bool TrackWindow(HWND window) {
+    if (g_unloading || !OwnsWindow(window)) {
+        return false;
+    }
+    if (auto it = g_generations.find(window); it != g_generations.end()) {
+        return it->second != 0;
+    }
+
+    const UINT_PTR generation = NextId();
+    if (!SetWindowSubclass(window, MotionSubclass, generation, 0)) {
+        return false;
+    }
+    {
+        std::lock_guard lock(g_ownerMutex);
+        if (!g_unloading) {
+            g_owners[window] = {GetCurrentThreadId(), generation};
+            g_generations[window] = generation;
+            return true;
+        }
+    }
+    RemoveWindowSubclass(window, MotionSubclass, generation);
+    return false;
+}
 
 // Diagnostic trace to %TEMP%\taskbar-autohide-motion.log (explorer's temp
 // folder).
@@ -317,7 +448,8 @@ bool IsTaskbarHiddenOnScreen(HWND hWnd) {
         return false;
     }
 
-    MONITORINFO monitorInfo{sizeof(monitorInfo)};
+    MONITORINFO monitorInfo{};
+    monitorInfo.cbSize = sizeof(monitorInfo);
     if (!GetMonitorInfoW(MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST),
                          &monitorInfo)) {
         return false;
@@ -362,34 +494,42 @@ using std__Ref_count_base__Decref_t = void(WINAPI*)(void* pThis);
 std__Ref_count_base__Decref_t std__Ref_count_base__Decref_Original = nullptr;
 
 // Why the last XamlRoot lookup failed, for the diagnostic trace.
-const wchar_t* g_targetFailure = L"";
+thread_local const wchar_t* g_targetFailure = L"";
+
+struct HostReference {
+    void* control;
+
+    ~HostReference() {
+        if (control) {
+            std__Ref_count_base__Decref_Original(control);
+        }
+    }
+};
+
+std::optional<size_t> TaskbarElementOffset(const BYTE* code) {
+    // x64: sub rsp, 28h; add rcx, positive aligned imm8.
+    constexpr BYTE prefix[] = {0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0xC1};
+    if (!code || !std::equal(std::begin(prefix), std::end(prefix), code)) {
+        return std::nullopt;
+    }
+    const BYTE offset = code[std::size(prefix)];
+    if (!offset || offset > 0x7F || offset % alignof(void*) != 0) {
+        return std::nullopt;
+    }
+    return offset;
+}
 
 XamlRoot XamlRootFromTaskbarHostSharedPtr(void* taskbarHostSharedPtr[2]) {
-    if (!taskbarHostSharedPtr[0]) {
-        if (taskbarHostSharedPtr[1] && std__Ref_count_base__Decref_Original) {
-            std__Ref_count_base__Decref_Original(taskbarHostSharedPtr[1]);
-        }
+    HostReference reference{taskbarHostSharedPtr[1]};
+    auto offset = TaskbarElementOffset(
+        static_cast<const BYTE*>(TaskbarHost_FrameHeight_Original));
+    if (!taskbarHostSharedPtr[0] || !reference.control || !offset) {
+        g_targetFailure = L"missing host or unknown FrameHeight ABI";
         return nullptr;
     }
 
-    size_t taskbarElementIUnknownOffset = 0x10;
-
-#if defined(_M_X64)
-    {
-        const BYTE* b =
-            static_cast<const BYTE*>(TaskbarHost_FrameHeight_Original);
-        if (b && b[0] == 0x48 && b[1] == 0x83 && b[2] == 0xEC && b[3] == 0x28 &&
-            b[4] == 0x48 && b[5] == 0x83 && b[6] == 0xC1 && b[7] <= 0x7F) {
-            taskbarElementIUnknownOffset = b[7];
-        }
-    }
-#else
-#error "This local mod currently targets x86-64 only"
-#endif
-
     auto* taskbarElementIUnknown = *reinterpret_cast<IUnknown**>(
-        static_cast<BYTE*>(taskbarHostSharedPtr[0]) +
-        taskbarElementIUnknownOffset);
+        static_cast<BYTE*>(taskbarHostSharedPtr[0]) + *offset);
 
     FrameworkElement taskbarElement = nullptr;
     if (taskbarElementIUnknown) {
@@ -397,19 +537,13 @@ XamlRoot XamlRootFromTaskbarHostSharedPtr(void* taskbarHostSharedPtr[2]) {
             winrt::guid_of<FrameworkElement>(), winrt::put_abi(taskbarElement));
     }
 
-    XamlRoot result = taskbarElement ? taskbarElement.XamlRoot() : nullptr;
-
-    if (taskbarHostSharedPtr[1] && std__Ref_count_base__Decref_Original) {
-        std__Ref_count_base__Decref_Original(taskbarHostSharedPtr[1]);
-    }
-
-    return result;
+    return taskbarElement ? taskbarElement.XamlRoot() : nullptr;
 }
 
 void* FindTaskListWndSite(void* taskBand, void* vftable) {
     void* site = taskBand;
     for (int i = 0; *reinterpret_cast<void**>(site) != vftable; i++) {
-        if (i == 20) {
+        if (i == kTaskBandSearchSlots) {
             return nullptr;
         }
         site = reinterpret_cast<void**>(site) + 1;
@@ -418,7 +552,7 @@ void* FindTaskListWndSite(void* taskBand, void* vftable) {
 }
 
 XamlRoot GetPrimaryTaskbarXamlRoot(HWND taskbarWnd) {
-    if (!CTaskBand_ITaskListWndSite_vftable ||
+    if (!g_ready.primaryMotion || !CTaskBand_ITaskListWndSite_vftable ||
         !CTaskBand_GetTaskbarHost_Original) {
         g_targetFailure = L"primary symbols missing";
         return nullptr;
@@ -454,7 +588,8 @@ XamlRoot GetPrimaryTaskbarXamlRoot(HWND taskbarWnd) {
 }
 
 XamlRoot GetSecondaryTaskbarXamlRoot(HWND taskbarWnd) {
-    if (!CSecondaryTaskBand_ITaskListWndSite_vftable ||
+    if (!g_ready.secondaryMotion ||
+        !CSecondaryTaskBand_ITaskListWndSite_vftable ||
         !CSecondaryTaskBand_GetTaskbarHost_Original) {
         g_targetFailure = L"secondary symbols missing";
         return nullptr;
@@ -558,14 +693,24 @@ MotionTarget GetTaskbarMotionTarget(HWND hWnd) {
 
 // The compositor of the taskbar XAML thread, taken from a detached element of
 // our own so the taskbar tree is never switched to handout-visual mode.
-composition::Compositor g_compositor{nullptr};
+thread_local std::unordered_map<HWND, composition::Compositor> g_compositors;
 
-composition::Compositor GetCompositor() {
-    if (!g_compositor) {
+composition::Compositor GetCompositor(HWND window) {
+    const auto generation = Generation(window);
+    auto it = g_compositors.find(window);
+    if (it != g_compositors.end()) {
+        return it->second;
+    }
+    composition::Compositor compositor{nullptr};
+    if (generation && !g_unloading) {
         try {
-            g_compositor = hosting::ElementCompositionPreview::GetElementVisual(
-                               winrt::Windows::UI::Xaml::Controls::Border())
-                               .Compositor();
+            compositor = hosting::ElementCompositionPreview::GetElementVisual(
+                             winrt::Windows::UI::Xaml::Controls::Border())
+                             .Compositor();
+            if (generation != Generation(window) || g_unloading) {
+                return nullptr;
+            }
+            g_compositors.emplace(window, compositor);
         } catch (winrt::hresult_error const& e) {
             Trace(L"getting the compositor threw 0x%08X %s",
                   static_cast<unsigned>(e.code()), e.message().c_str());
@@ -573,7 +718,7 @@ composition::Compositor GetCompositor() {
             Trace(L"getting the compositor threw");
         }
     }
-    return g_compositor;
+    return compositor;
 }
 
 winrt::Windows::Foundation::TimeSpan Milliseconds(int ms) {
@@ -668,7 +813,7 @@ struct Segment {
 };
 
 // The translation segment currently rendered for each taskbar.
-std::unordered_map<HWND, Segment> g_rendered;
+thread_local std::unordered_map<HWND, Segment> g_rendered;
 
 numerics::float3 RenderedTranslation(HWND hWnd) {
     auto it = g_rendered.find(hWnd);
@@ -681,11 +826,11 @@ void RecordSegment(HWND hWnd, Motion const& motion) {
 }
 
 // Animates Translation along `motion`. Returns null on failure.
-composition::CompositionAnimation AnimateTranslation(UIElement const& element,
-                                                     Motion const& motion) {
+composition::CompositionAnimation
+AnimateTranslation(HWND hWnd, UIElement const& element, Motion const& motion) {
     const numerics::float3& from = motion.from;
     try {
-        auto compositor = GetCompositor();
+        auto compositor = GetCompositor(hWnd);
         if (!compositor) {
             return nullptr;
         }
@@ -729,7 +874,9 @@ void SetContentOpacity(UIElement const& element, bool visible) {
     }
 
     try {
-        element.Opacity((visible || !g_settings.fadeHidden) ? 1.0 : 0.0);
+        const bool opaque = MotionPolicy::ContentVisible(
+            visible, g_settings.fadeHidden, g_unloading.load());
+        element.Opacity(opaque ? 1.0 : 0.0);
     } catch (...) {
         Trace(L"setting opacity threw");
     }
@@ -760,14 +907,15 @@ struct ScaleAnimation {
     composition::CompositionAnimation animation{nullptr};
 };
 
-std::unordered_map<HWND, std::vector<ScaleAnimation>> g_scaleAnimations;
+thread_local std::unordered_map<HWND, std::vector<ScaleAnimation>>
+    g_scaleAnimations;
 
 // The system tray's visual is driven by Windows (handout visual), which rules
 // out the UIElement Scale; it pops through a RenderTransform instead.
 using winrt::Windows::UI::Xaml::Media::CompositeTransform;
 namespace animation = winrt::Windows::UI::Xaml::Media::Animation;
 
-std::unordered_map<HWND, animation::Storyboard> g_trayPops;
+thread_local std::unordered_map<HWND, animation::Storyboard> g_trayPops;
 
 // The Floating Dock Helpers mod moves the tray with the same transform
 // (TranslateX), so it is shared: each mod only touches its own properties and
@@ -796,11 +944,12 @@ void StopTrayPop(HWND hWnd) {
     if (it == g_trayPops.end()) {
         return;
     }
+    auto storyboard = std::move(it->second);
+    g_trayPops.erase(it);
     try {
-        it->second.Stop();
+        storyboard.Stop();
     } catch (...) {
     }
-    g_trayPops.erase(it);
 }
 
 void StopScalePop(HWND hWnd) {
@@ -811,7 +960,9 @@ void StopScalePop(HWND hWnd) {
         return;
     }
 
-    for (auto& scale : it->second) {
+    auto animations = std::move(it->second);
+    g_scaleAnimations.erase(it);
+    for (auto& scale : animations) {
         try {
             if (auto element = scale.element.get()) {
                 StopAnimation(element, scale.animation);
@@ -820,21 +971,81 @@ void StopScalePop(HWND hWnd) {
         } catch (...) {
         }
     }
-    g_scaleAnimations.erase(it);
 }
 
-// The visible shape of a top-level taskbar part: one level down (the dock's
-// RootGrid, the tray's SystemTrayFrameGrid). The top-level frames span the
-// full taskbar height and don't react to Scale.
-FrameworkElement VisiblePart(FrameworkElement const& part) {
-    using winrt::Windows::UI::Xaml::Media::VisualTreeHelper;
-    if (VisualTreeHelper::GetChildrenCount(part) > 0) {
-        if (auto inner = VisualTreeHelper::GetChild(part, 0)
-                             .try_as<FrameworkElement>()) {
-            return inner;
+struct ScaleParts {
+    FrameworkElement dock{nullptr};
+    FrameworkElement rootGrid{nullptr};
+    bool nestedTray = false;
+    FrameworkElement background{nullptr};
+    FrameworkElement tray{nullptr};
+    FrameworkElement trayGrid{nullptr};
+};
+
+bool FindScaleParts(DependencyObject const& node,
+                    ScaleParts& parts,
+                    int depth,
+                    int& budget,
+                    bool insideDock,
+                    bool insideTray) {
+    using Media::VisualTreeHelper;
+    constexpr int kMaxDepth = 24;
+    if (--budget < 0 || depth > kMaxDepth) {
+        return false;
+    }
+    if (auto element = node.try_as<FrameworkElement>()) {
+        auto type = winrt::get_class_name(element);
+        if (type == L"Taskbar.TaskbarFrame") {
+            if (parts.dock || insideTray) {
+                return false;
+            }
+            parts.dock = element;
+            insideDock = true;
+        } else if (type == L"SystemTray.SystemTrayFrame") {
+            if (parts.tray) {
+                return false;
+            }
+            parts.nestedTray = insideDock;
+            parts.tray = element;
+            insideTray = true;
+        } else if (insideDock && !insideTray && element.Name() == L"RootGrid" &&
+                   Media::VisualTreeHelper::GetParent(node) == parts.dock) {
+            if (parts.rootGrid) {
+                return false;
+            }
+            parts.rootGrid = element;
+        } else if (insideTray && element.Name() == L"SystemTrayFrameGrid") {
+            if (parts.trayGrid) {
+                return false;
+            }
+            parts.trayGrid = element;
+            return true;
+        } else if (insideDock && !insideTray &&
+                   type == L"Taskbar.TaskbarBackground" &&
+                   element.Name() == L"BackgroundControl") {
+            if (parts.background ||
+                VisualTreeHelper::GetChildrenCount(node) != 1) {
+                return false;
+            }
+            parts.background =
+                VisualTreeHelper::GetChild(node, 0).try_as<FrameworkElement>();
+            return !!parts.background;
         }
     }
-    return part;
+    int count = VisualTreeHelper::GetChildrenCount(node);
+    for (int index = 0; index < count; ++index) {
+        if (!FindScaleParts(VisualTreeHelper::GetChild(node, index), parts,
+                            depth + 1, budget, insideDock, insideTray)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ValidPart(FrameworkElement const& part) {
+    return part && std::isfinite(part.ActualWidth()) &&
+           std::isfinite(part.ActualHeight()) && part.ActualWidth() > 0 &&
+           part.ActualHeight() > 0;
 }
 
 // Impulse response of a spring with SwiftUI's duration/bounce
@@ -851,19 +1062,31 @@ double SpringImpulse(double t, double durationSeconds, double bounce) {
 
 // Starts the pop and returns its duration in ms (0 if nothing started).
 int StartScalePop(HWND hWnd, UIElement const& root) {
-    using winrt::Windows::UI::Xaml::Media::VisualTreeHelper;
-
+    const UINT_PTR generation = Generation(hWnd);
     StopScalePop(hWnd);
 
     const float amplitude = g_settings.scaleBouncePercent / 100.0f;
-    auto compositor = GetCompositor();
+    auto compositor = GetCompositor(hWnd);
     if (!compositor || amplitude <= 0.0f) {
         return 0;
     }
 
-    int count = 0;
+    ScaleParts parts;
     try {
-        count = VisualTreeHelper::GetChildrenCount(root);
+        constexpr int kMaxScaleNodes = 2048;
+        int budget = kMaxScaleNodes;
+        if (!FindScaleParts(root, parts, 0, budget, false, false)) {
+            return 0;
+        }
+        // The sibling layout can pop the entire dock including its icons.
+        // On 26H2 that would also scale the tray a second time.
+        if (!parts.nestedTray && parts.rootGrid) {
+            parts.background = parts.rootGrid;
+        }
+        if (!ValidPart(parts.background) ||
+            (parts.tray && !ValidPart(parts.trayGrid))) {
+            return 0;
+        }
     } catch (...) {
         return 0;
     }
@@ -874,17 +1097,18 @@ int StartScalePop(HWND hWnd, UIElement const& root) {
     const double bounce = g_settings.scalePopBounceX100 / 100.0;
     double peakValue = 0.0;
     int durationMs = 0;
-    for (int ms = 0; ms <= 2000; ms += 2) {
+    for (int ms = 0; ms <= kMaxSpringDurationMs; ms += kSpringSampleStepMs) {
         peakValue = std::max(
             peakValue, SpringImpulse(ms / 1000.0, springDuration, bounce));
     }
-    for (int ms = 0; ms <= 2000; ms += 2) {
+    for (int ms = 0; ms <= kMaxSpringDurationMs; ms += kSpringSampleStepMs) {
         if (std::abs(SpringImpulse(ms / 1000.0, springDuration, bounce)) >
             peakValue * 0.02) {
             durationMs = ms;
         }
     }
-    durationMs = std::clamp(durationMs + 2, 100, 2000);
+    durationMs = std::clamp(durationMs + kSpringSampleStepMs,
+                            kMinSpringDurationMs, kMaxSpringDurationMs);
     if (peakValue <= 0.0) {
         return 0;
     }
@@ -900,33 +1124,35 @@ int StartScalePop(HWND hWnd, UIElement const& root) {
                                    peakValue));
     }
 
-    auto& started = g_scaleAnimations[hWnd];
+    bool dockStarted = false;
     bool trayStarted = false;
-    for (int i = 0; i < count; i++) {
+    for (bool isTray : {false, true}) {
         try {
-            auto top =
-                VisualTreeHelper::GetChild(root, i).try_as<FrameworkElement>();
-            if (!top) {
+            if (generation != Generation(hWnd) || g_unloading) {
+                return 0;
+            }
+            auto part = isTray ? parts.trayGrid : parts.background;
+            if (!part) {
                 continue;
             }
 
-            auto part = VisiblePart(top);
-            if (part.ActualWidth() <= 0 || part.ActualHeight() <= 0) {
-                continue;
-            }
-
-            if (std::wstring_view(winrt::get_class_name(top))
-                    .find(L"SystemTray") != std::wstring_view::npos) {
-                // Scale the tray's frame around the center of its visible
-                // pill (inside the transparent border).
+            if (isTray) {
                 const Thickness border = PanelBorder(part);
-                const auto offset = part.ActualOffset();
-                auto transform = PartTransform(top);
+                const auto offset =
+                    part.TransformToVisual(parts.tray).TransformPoint({0, 0});
+                if (!std::isfinite(offset.X) || !std::isfinite(offset.Y) ||
+                    !std::isfinite(border.Left + border.Right) ||
+                    !std::isfinite(border.Top + border.Bottom) ||
+                    part.ActualWidth() <= border.Left + border.Right ||
+                    part.ActualHeight() <= border.Top + border.Bottom) {
+                    continue;
+                }
+                auto transform = PartTransform(parts.tray);
                 transform.CenterX(
-                    offset.x + border.Left +
+                    offset.X + border.Left +
                     (part.ActualWidth() - border.Left - border.Right) / 2);
                 transform.CenterY(
-                    offset.y + border.Top +
+                    offset.Y + border.Top +
                     (part.ActualHeight() - border.Top - border.Bottom) / 2);
 
                 animation::Storyboard storyboard;
@@ -951,7 +1177,11 @@ int StartScalePop(HWND hWnd, UIElement const& root) {
                     storyboard.Children().Append(keyframes);
                 }
                 storyboard.Begin();
-                g_trayPops[hWnd] = storyboard;
+                if (generation != Generation(hWnd) || g_unloading) {
+                    storyboard.Stop();
+                    return 0;
+                }
+                g_trayPops.insert_or_assign(hWnd, storyboard);
                 trayStarted = true;
 
                 Trace(L"scale pop on the tray (RenderTransform) %.0fx%.0f, "
@@ -979,7 +1209,14 @@ int StartScalePop(HWND hWnd, UIElement const& root) {
             part.CenterPoint(center);
             animation.Target(L"Scale");
             part.StartAnimation(animation);
-            started.push_back({winrt::make_weak<UIElement>(part), animation});
+            if (generation != Generation(hWnd) || g_unloading) {
+                StopAnimation(part, animation);
+                part.Scale({1.0f, 1.0f, 1.0f});
+                return 0;
+            }
+            g_scaleAnimations[hWnd].push_back(
+                {winrt::make_weak<UIElement>(part), animation});
+            dockStarted = true;
 
             Trace(L"scale pop on %s#%s %.0fx%.0f, %dms",
                   winrt::get_class_name(part).c_str(), part.Name().c_str(),
@@ -992,12 +1229,13 @@ int StartScalePop(HWND hWnd, UIElement const& root) {
         }
     }
 
-    return started.empty() && !trayStarted ? 0 : durationMs;
+    return dockStarted || trayStarted ? durationMs : 0;
 }
 
 // Places the content at its resting state: untranslated, and opaque unless
 // hidden with fading enabled.
 void SetRestingState(HWND hWnd, UIElement const& element, bool visible) {
+    const UINT_PTR generation = Generation(hWnd);
     g_rendered.erase(hWnd);
     StopScalePop(hWnd);
 
@@ -1007,7 +1245,9 @@ void SetRestingState(HWND hWnd, UIElement const& element, bool visible) {
 
     try {
         element.Translation({0.0f, 0.0f, 0.0f});
-        SetContentOpacity(element, visible);
+        if (generation == Generation(hWnd) && (generation || visible)) {
+            SetContentOpacity(element, visible);
+        }
     } catch (winrt::hresult_error const& e) {
         Trace(L"setting resting state threw 0x%08X %s",
               static_cast<unsigned>(e.code()), e.message().c_str());
@@ -1019,13 +1259,9 @@ void SetRestingState(HWND hWnd, UIElement const& element, bool visible) {
 // -----------------------------------------------------------------------------
 // TrayUI::SlideWindow handoff.
 //
-// Reveal: the content is transparent while hidden. Start the slide from the
-// hidden offset and the fade-in, then move the HWND to its final rect without
-// the native slide.
-//
-// Hide: slide the content to the hidden offset while fading out, keeping the
-// HWND in place. Once done (content transparent), commit the native hidden
-// rect, and a moment later reset the translation.
+// Reveal moves the HWND first and settles on a timer. Hide keeps the HWND
+// visible while pumping messages and commits the hidden rect synchronously.
+// A pending HideCommit has no timer and can be reversed or cancelled.
 // -----------------------------------------------------------------------------
 
 using TrayUI_SlideWindow_t = void(WINAPI*)(void* pThis,
@@ -1039,21 +1275,18 @@ TrayUI_SlideWindow_t TrayUI_SlideWindow_Original = nullptr;
 enum class PendingKind {
     RevealSettle,
     HideCommit,
-    HideCleanup,
 };
 
 struct PendingAnimation {
     PendingKind kind;
     UINT_PTR timerId = 0;
     HWND hWnd = nullptr;
-    void* trayUi = nullptr;
-    RECT endRect{};
-    HMONITOR monitor = nullptr;
     winrt::weak_ref<UIElement> element;
     composition::CompositionAnimation translation{nullptr};
+    UINT_PTR generation = 0;
 };
 
-std::unordered_map<HWND, PendingAnimation> g_pendingAnimations;
+thread_local std::unordered_map<HWND, PendingAnimation> g_pendingAnimations;
 
 // Set while Hide pumps messages inside SlideWindow. This is thread-local
 // because taskbar windows can have separate UI threads.
@@ -1061,6 +1294,7 @@ struct SyncHideState {
     bool active = false;
     bool revealRequested = false;
     HWND hWnd = nullptr;
+    UINT_PTR generation = 0;
     void* trayUi = nullptr;
     RECT revealRect{};
     HMONITOR revealMonitor = nullptr;
@@ -1073,6 +1307,7 @@ struct SyncHideGuard {
         g_syncHide = {};
         g_syncHide.active = true;
         g_syncHide.hWnd = hWnd;
+        g_syncHide.generation = Generation(hWnd);
     }
 
     SyncHideGuard(SyncHideGuard const&) = delete;
@@ -1100,9 +1335,7 @@ enum class SyncHideWaitResult {
 // Keeps the taskbar UI thread responsive while the composition animation runs.
 // WM_QUIT is reposted before returning so the enclosing message loop still sees
 // it; the caller then commits the native hide handoff immediately.
-SyncHideWaitResult
-WaitForHideAnimation(ULONGLONG start, int durationMs, bool& rendered) {
-    const ULONGLONG renderDeadline = start + 60;
+SyncHideWaitResult WaitForHideAnimation(ULONGLONG start, int durationMs) {
     const ULONGLONG deadline = start + durationMs;
     MSG msg{};
 
@@ -1119,11 +1352,7 @@ WaitForHideAnimation(ULONGLONG start, int durationMs, bool& rendered) {
             return SyncHideWaitResult::Complete;
         }
 
-        ULONGLONG waitMs = deadline - now;
-        if (!rendered && now < renderDeadline) {
-            waitMs = std::min(waitMs, renderDeadline - now);
-        }
-
+        const ULONGLONG waitMs = deadline - now;
         const DWORD waitResult =
             MsgWaitForMultipleObjectsEx(0, nullptr, static_cast<DWORD>(waitMs),
                                         QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -1147,6 +1376,9 @@ WaitForHideAnimation(ULONGLONG start, int durationMs, bool& rendered) {
             if (g_syncHide.revealRequested) {
                 return SyncHideWaitResult::RevealRequested;
             }
+            if (GetTickCount64() >= deadline) {
+                return SyncHideWaitResult::Complete;
+            }
         }
     }
 }
@@ -1160,8 +1392,12 @@ std::optional<PendingKind> PendingKindFor(HWND hWnd) {
 }
 
 void StopPendingAnimations(PendingAnimation const& pending) {
-    if (auto element = pending.element.get()) {
-        StopAnimation(element, pending.translation);
+    try {
+        if (auto element = pending.element.get()) {
+            StopAnimation(element, pending.translation);
+        }
+    } catch (...) {
+        Trace(L"animation target no longer available");
     }
 }
 
@@ -1178,7 +1414,7 @@ void CancelPendingAnimation(HWND hWnd, bool stopAnimations) {
     g_pendingAnimations.erase(it);
 
     if (pending.timerId) {
-        KillTimer(nullptr, pending.timerId);
+        KillTimer(hWnd, pending.timerId);
     }
 
     if (stopAnimations) {
@@ -1186,11 +1422,13 @@ void CancelPendingAnimation(HWND hWnd, bool stopAnimations) {
     }
 }
 
-void CALLBACK AnimationTimerProc(HWND, UINT, UINT_PTR idEvent, DWORD);
-
 bool SchedulePending(PendingAnimation pending, int delayMs) {
+    if (!pending.generation || pending.generation != Generation(pending.hWnd) ||
+        g_unloading || g_pendingAnimations.contains(pending.hWnd)) {
+        return false;
+    }
     UINT_PTR timerId =
-        SetTimer(nullptr, 0, static_cast<UINT>(delayMs), AnimationTimerProc);
+        SetTimer(pending.hWnd, NextId(), static_cast<UINT>(delayMs), nullptr);
     if (!timerId) {
         return false;
     }
@@ -1200,65 +1438,24 @@ bool SchedulePending(PendingAnimation pending, int delayMs) {
     return true;
 }
 
-void CALLBACK AnimationTimerProc(HWND, UINT, UINT_PTR idEvent, DWORD) {
-    KillTimer(nullptr, idEvent);
-
-    PendingAnimation pending{};
-    bool found = false;
-
-    for (auto it = g_pendingAnimations.begin(); it != g_pendingAnimations.end();
-         ++it) {
-        if (it->second.timerId == idEvent) {
-            pending = std::move(it->second);
-            g_pendingAnimations.erase(it);
-            found = true;
-            break;
+bool AnimationTimerProc(HWND window, UINT_PTR idEvent) {
+    auto it = g_pendingAnimations.find(window);
+    if (it == g_pendingAnimations.end() || it->second.timerId != idEvent ||
+        it->second.generation != Generation(window)) {
+        return false;
+    }
+    KillTimer(window, idEvent);
+    PendingAnimation pending = std::move(it->second);
+    g_pendingAnimations.erase(it);
+    StopPendingAnimations(pending);
+    if (!g_unloading && pending.generation == Generation(window)) {
+        try {
+            SetRestingState(window, pending.element.get(), true);
+        } catch (...) {
+            Trace(L"reveal target no longer available");
         }
     }
-
-    if (!found || g_unloading.load(std::memory_order_acquire)) {
-        return;
-    }
-
-    auto element = pending.element.get();
-
-    switch (pending.kind) {
-    case PendingKind::RevealSettle:
-        StopPendingAnimations(pending);
-        SetRestingState(pending.hWnd, element, true);
-        Trace(L"reveal done");
-        break;
-
-    case PendingKind::HideCommit: {
-        // The content has slid to the hidden position, where only the
-        // thin strip is on screen. Make it transparent and move the HWND
-        // to Windows' hidden rect.
-        SetContentOpacity(element, false);
-
-        TrayUI_SlideWindow_Original(pending.trayUi, pending.hWnd,
-                                    &pending.endRect, pending.monitor, false,
-                                    false);
-
-        // Reset the translation a few frames later, so the HWND move and
-        // the reset can't be composed into the same frame.
-        PendingAnimation cleanup = pending;
-        cleanup.kind = PendingKind::HideCleanup;
-        cleanup.timerId = 0;
-        if (!SchedulePending(std::move(cleanup), kHideCleanupMs)) {
-            StopPendingAnimations(pending);
-            SetRestingState(pending.hWnd, element, false);
-        }
-
-        Trace(L"hide committed");
-        break;
-    }
-
-    case PendingKind::HideCleanup:
-        StopPendingAnimations(pending);
-        SetRestingState(pending.hWnd, element, false);
-        Trace(L"hide done");
-        break;
-    }
+    return true;
 }
 
 void SlideNative(void* pThis,
@@ -1268,9 +1465,12 @@ void SlideNative(void* pThis,
                  bool show,
                  bool animate,
                  UIElement const& element) {
+    const UINT_PTR generation = Generation(hWnd);
     CancelPendingAnimation(hWnd, true);
     TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, show, animate);
-    SetRestingState(hWnd, element, show);
+    if (generation && Generation(hWnd) == generation) {
+        SetRestingState(hWnd, element, show);
+    }
 }
 
 void Reveal(void* pThis,
@@ -1279,6 +1479,7 @@ void Reveal(void* pThis,
             HMONITOR monitor,
             RECT const& currentRect,
             MotionTarget const& target) {
+    const UINT_PTR generation = Generation(hWnd);
     UIElement const& element = target.element;
     const auto pendingKind = PendingKindFor(hWnd);
 
@@ -1308,8 +1509,11 @@ void Reveal(void* pThis,
 
     CancelPendingAnimation(hWnd, true);
 
-    Motion motion{
-        from, {0.0f, 0.0f, 0.0f}, g_settings.revealDurationMs, kRevealCurve};
+    Motion motion{from,
+                  {0.0f, 0.0f, 0.0f},
+                  g_settings.revealDurationMs,
+                  kRevealCurve,
+                  std::nullopt};
 
     const float travel = numerics::length(from);
     if (g_settings.profile == MotionProfile::Expressive &&
@@ -1325,7 +1529,7 @@ void Reveal(void* pThis,
         };
     }
 
-    auto translation = AnimateTranslation(element, motion);
+    auto translation = AnimateTranslation(hWnd, element, motion);
     if (!translation) {
         SlideNative(pThis, hWnd, rect, monitor, true, true, element);
         return;
@@ -1342,17 +1546,27 @@ void Reveal(void* pThis,
     // The opacity change and the translation are committed in the same XAML
     // frame, so the content either stays transparent or starts at the hidden
     // offset, whichever frame the HWND move below is composed in.
+    if (!generation || generation != Generation(hWnd)) {
+        StopAnimation(element, translation);
+        return;
+    }
     SetContentOpacity(element, true);
 
     // Commit Explorer's visible state and HWND rect without the native slide.
     TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, true, false);
+    if (g_unloading || generation != Generation(hWnd) ||
+        g_pendingAnimations.contains(hWnd)) {
+        StopAnimation(element, translation);
+        return;
+    }
 
     PendingAnimation pending{
-        PendingKind::RevealSettle, 0,           hWnd, pThis, *rect, monitor,
-        winrt::make_weak(element), translation,
+        PendingKind::RevealSettle, 0,           hWnd,
+        winrt::make_weak(element), translation, generation,
     };
 
-    if (!SchedulePending(std::move(pending), durationMs + 32)) {
+    if (!SchedulePending(std::move(pending),
+                         durationMs + kRevealSettlePaddingMs)) {
         StopAnimation(element, translation);
         SetRestingState(hWnd, element, true);
     }
@@ -1367,13 +1581,9 @@ void Hide(void* pThis,
           HMONITOR monitor,
           RECT const& currentRect,
           MotionTarget const& target) {
+    const UINT_PTR generation = Generation(hWnd);
     UIElement const& element = target.element;
-    const auto pendingKind = PendingKindFor(hWnd);
-
-    // Already hidden (HWND at the hidden rect), or the HWND already moved to
-    // the hidden position: let Windows place it directly.
-    if (EqualRect(&currentRect, rect) ||
-        pendingKind == PendingKind::HideCleanup) {
+    if (EqualRect(&currentRect, rect)) {
         SlideNative(pThis, hWnd, rect, monitor, false, false, element);
         return;
     }
@@ -1394,8 +1604,9 @@ void Hide(void* pThis,
 
     const int durationMs = g_settings.hideDurationMs;
 
-    const Motion motion{from, hiddenOffset, durationMs, kHideCurve};
-    auto translation = AnimateTranslation(element, motion);
+    const Motion motion{from, hiddenOffset, durationMs, kHideCurve,
+                        std::nullopt};
+    auto translation = AnimateTranslation(hWnd, element, motion);
     if (!translation) {
         SlideNative(pThis, hWnd, rect, monitor, false, true, element);
         return;
@@ -1408,29 +1619,22 @@ void Hide(void* pThis,
     // the compositor, independent of this thread; keep pumping messages until
     // the full duration has elapsed so XAML and Explorer stay responsive.
     const ULONGLONG start = GetTickCount64();
+    if (!generation || generation != Generation(hWnd)) {
+        StopAnimation(element, translation);
+        return;
+    }
+    g_pendingAnimations[hWnd] = PendingAnimation{
+        PendingKind::HideCommit,   0,           hWnd,
+        winrt::make_weak(element), translation, generation,
+    };
     SyncHideGuard syncHide(hWnd);
-    SyncHideWaitResult waitResult = SyncHideWaitResult::Complete;
+    // The animation already nudges Translation to request a frame. Avoid
+    // subscribing a stack-capturing Rendering delegate across a nested pump.
+    auto waitResult = WaitForHideAnimation(start, durationMs);
     {
-        bool rendered = false;
-        winrt::event_token token{};
-        try {
-            token =
-                winrt::Windows::UI::Xaml::Media::CompositionTarget::Rendering(
-                    [&rendered](auto const&, auto const&) {
-                        rendered = true;
-                    });
-        } catch (...) {
-            rendered = true;
-        }
-
-        waitResult = WaitForHideAnimation(start, durationMs, rendered);
-
-        if (token) {
-            try {
-                winrt::Windows::UI::Xaml::Media::CompositionTarget::Rendering(
-                    token);
-            } catch (...) {
-            }
+        if (generation != Generation(hWnd)) {
+            StopAnimation(element, translation);
+            return;
         }
 
         if (waitResult == SyncHideWaitResult::RevealRequested &&
@@ -1439,16 +1643,7 @@ void Hide(void* pThis,
             // The pointer came back while the hide was being committed. The
             // HWND never moved; reveal from the rendered translation.
             Trace(L"hide reversed during commit");
-            g_pendingAnimations[hWnd] = PendingAnimation{
-                PendingKind::HideCommit,
-                0,
-                hWnd,
-                pThis,
-                *rect,
-                monitor,
-                winrt::make_weak<UIElement>(element),
-                translation,
-            };
+
             RECT revealCurrentRect{};
             if (!GetWindowRect(hWnd, &revealCurrentRect)) {
                 revealCurrentRect = currentRect;
@@ -1473,15 +1668,21 @@ void Hide(void* pThis,
     // The content is at the hidden offset, where only the thin strip is on
     // screen. Hide it and reset the translation in the same XAML frame, then
     // move the HWND to Windows' hidden rect.
-    StopAnimation(element, translation);
-    SetRestingState(hWnd, element, false);
+    CancelPendingAnimation(hWnd, true);
+    if (generation != Generation(hWnd)) {
+        return;
+    }
+    SetRestingState(hWnd, element, g_unloading.load());
+    if (generation != Generation(hWnd)) {
+        return;
+    }
     TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, false, false);
 
     // A reveal received while the native handoff ran is started from the new
     // hidden HWND position. Earlier requests were handled before committing.
     SyncHideState deferredReveal = syncHide.Release();
-    if (deferredReveal.revealRequested &&
-        !g_unloading.load(std::memory_order_acquire)) {
+    if (deferredReveal.revealRequested && generation == Generation(hWnd) &&
+        !g_unloading.load()) {
         RECT revealCurrentRect{};
         if (!GetWindowRect(hWnd, &revealCurrentRect)) {
             revealCurrentRect = *rect;
@@ -1509,13 +1710,6 @@ void Hide(void* pThis,
 
 constexpr UINT kEdgePollMs = 40;
 
-// The arguments Windows passes when the mouse reveals the taskbar
-// (TrayUnhideFlags 0, UnhideRequest 15), as traced on 26200.
-constexpr int kUnhideFlagsNone = 0;
-constexpr int kUnhideRequestMouse = 15;
-// The request Windows makes when a taskbar button starts flashing.
-constexpr int kUnhideRequestAttention = 17;
-
 using TrayUI_Unhide_t = void(WINAPI*)(void* pThis, int flags, int request);
 TrayUI_Unhide_t TrayUI_Unhide_Original = nullptr;
 
@@ -1535,17 +1729,21 @@ TrayUI__Hide_t TrayUI__Hide_Original = nullptr;
 // WndProc's is 8 bytes before Unhide's), so the right one is found by looking
 // for Unhide itself in the vtables around the pointer they receive. Only
 // touched on the taskbar UI thread.
-std::atomic<void*> g_trayUi{nullptr};
-std::atomic<HWND> g_primaryTaskbar{nullptr};
-std::atomic<DWORD> g_primaryTrayUiThreadId{0};
+struct PrimaryTray {
+    void* unhideThis = nullptr;
+    HWND window = nullptr;
+    DWORD thread = 0;
+    UINT_PTR revision = 0;
+    void* wndProcThis = nullptr;
+    void* failedLookup = nullptr;
+};
+
+thread_local PrimaryTray g_primary;
 std::atomic<UINT> g_panelSessionClosedMessage{0};
-void* g_primaryWndProcThis = nullptr;
-void* g_failedTrayUiLookupThis = nullptr;
-void* g_lastPrimaryHideThis = nullptr;
-void* g_lastPrimaryHideTrayUi = nullptr;
-UINT_PTR g_lastPrimaryHideEpoch = 0;
-UINT_PTR g_primaryTrayUiRevision = 0;
-UINT_PTR g_lastCompletedPanelEpoch = 0;
+thread_local void* g_lastPrimaryHideThis = nullptr;
+thread_local void* g_lastPrimaryHideTrayUi = nullptr;
+thread_local UINT_PTR g_lastPrimaryHideEpoch = 0;
+thread_local UINT_PTR g_lastCompletedPanelEpoch = 0;
 
 struct PendingPanelResume {
     HWND taskbar = nullptr;
@@ -1558,18 +1756,18 @@ struct PendingPanelResume {
 
 // Accessed only by the primary taskbar UI thread. The close message and the
 // window timer both arrive on that thread.
-PendingPanelResume g_pendingPanelResume;
-HWND g_edgeTaskbar = nullptr;
-UINT_PTR g_edgePollTimer = 0;
+thread_local PendingPanelResume g_pendingPanelResume;
+thread_local HWND g_edgeTaskbar = nullptr;
+thread_local UINT_PTR g_edgePollTimer = 0;
 // Set once the unhide was requested for the current visit to the edge.
-bool g_edgeRequested = false;
+thread_local bool g_edgeRequested = false;
 // Geometry only: keep testing the current cursor, taskbar and fullscreen
 // window each tick. A stationary cursor never suppresses reveal checks.
-bool g_edgeGeometryValid = false;
-POINT g_edgeGeometryCursor{};
-RECT g_edgeGeometryTaskbar{};
-HMONITOR g_edgeGeometryMonitor{};
-MONITORINFO g_edgeGeometry{sizeof(MONITORINFO)};
+thread_local bool g_edgeGeometryValid = false;
+thread_local POINT g_edgeGeometryCursor{};
+thread_local RECT g_edgeGeometryTaskbar{};
+thread_local HMONITOR g_edgeGeometryMonitor{};
+thread_local MONITORINFO g_edgeGeometry{};
 
 // Executable sections of taskbar.dll, where every vtable entry points.
 std::vector<std::pair<uintptr_t, uintptr_t>> g_taskbarCode;
@@ -1583,8 +1781,6 @@ void RecordTaskbarImage(HMODULE module) {
     g_taskbarImageBegin = reinterpret_cast<uintptr_t>(base);
     g_taskbarImageEnd = g_taskbarImageBegin + nt->OptionalHeader.SizeOfImage;
 
-    // Called again by each symbol retry.
-    g_taskbarCode.clear();
     const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
     for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++, section++) {
         if (section->Characteristics & IMAGE_SCN_MEM_EXECUTE) {
@@ -1620,7 +1816,7 @@ int VtableSlotOf(const BYTE* object, void* function) {
 
     const size_t available =
         (g_taskbarImageEnd - vtableAddress) / sizeof(void*);
-    for (size_t i = 0; i < std::min<size_t>(available, 1024); i++) {
+    for (size_t i = 0; i < std::min(available, kMaxVtableSlots); i++) {
         if (vtable[i] == function) {
             return static_cast<int>(i);
         }
@@ -1644,7 +1840,8 @@ void* FindTrayUiInterface(void* received,
     auto bytes = static_cast<const BYTE*>(received);
     int bestOffset = 0;
     int bestSlot = -1;
-    for (int offset = -0x20; offset <= 0x40; offset += sizeof(void*)) {
+    for (int offset = kFirstInterfaceOffset; offset <= kLastInterfaceOffset;
+         offset += sizeof(void*)) {
         int slot = VtableSlotOf(
             bytes + offset, reinterpret_cast<void*>(TrayUI_Unhide_Original));
         if (slot >= 0 && (bestSlot < 0 || slot < bestSlot)) {
@@ -1676,7 +1873,7 @@ bool IsPrimaryTaskbarWindow(HWND hWnd) {
         return true;
     }
 
-    return g_primaryTaskbar.load(std::memory_order_acquire) == hWnd;
+    return g_primary.window == hWnd;
 }
 
 bool IsTrayUiPointerFor(void* candidate, void* trayUi) {
@@ -1696,8 +1893,12 @@ bool IsTrayUiPointerFor(void* candidate, void* trayUi) {
     const uintptr_t distance = candidateAddress > trayUiAddress
                                    ? candidateAddress - trayUiAddress
                                    : trayUiAddress - candidateAddress;
-    return distance <= 0x40 && distance % sizeof(void*) == 0;
+    return distance <= kLastInterfaceOffset && distance % sizeof(void*) == 0;
 }
+
+void ResetAttention();
+void StopEdgePoll();
+void StartEdgePoll(HWND taskbar);
 
 void CancelPendingPanelResume(const wchar_t* reason) {
     if (!g_pendingPanelResume.timerId) {
@@ -1705,7 +1906,7 @@ void CancelPendingPanelResume(const wchar_t* reason) {
         return;
     }
 
-    KillTimer(nullptr, g_pendingPanelResume.timerId);
+    KillTimer(g_pendingPanelResume.taskbar, g_pendingPanelResume.timerId);
     Trace(L"panel bridge: cancel epoch=%llu (%s)",
           static_cast<unsigned long long>(g_pendingPanelResume.epoch), reason);
     g_pendingPanelResume = {};
@@ -1716,28 +1917,24 @@ void ResetPrimaryTrayUi(HWND taskbar, const wchar_t* reason) {
         CancelPendingPanelResume(reason);
     }
 
-    if (g_primaryTaskbar.load(std::memory_order_acquire) == taskbar) {
+    if (g_primary.window == taskbar) {
+        ResetAttention();
+        g_edgeRequested = false;
         RemovePropW(taskbar, kPanelBridgeReadyProperty);
-        g_trayUi.store(nullptr, std::memory_order_release);
-        g_primaryTaskbar.store(nullptr, std::memory_order_release);
-        g_primaryTrayUiThreadId.store(0, std::memory_order_release);
-        g_primaryWndProcThis = nullptr;
-        g_failedTrayUiLookupThis = nullptr;
+        g_primary = {};
         g_lastPrimaryHideThis = nullptr;
         g_lastPrimaryHideTrayUi = nullptr;
         g_lastPrimaryHideEpoch = 0;
         g_lastCompletedPanelEpoch = 0;
-        g_primaryTrayUiRevision++;
         Trace(L"panel bridge: primary TrayUI context cleared (%s)", reason);
     }
 }
 
 void PublishPanelBridgeReady(HWND taskbar) {
-    if (g_unloading.load(std::memory_order_acquire) ||
-        !g_trayUi.load(std::memory_order_acquire) || !g_primaryWndProcThis ||
-        g_primaryTaskbar.load(std::memory_order_acquire) != taskbar ||
-        g_primaryTrayUiThreadId.load(std::memory_order_acquire) !=
-            GetCurrentThreadId() ||
+    if (!g_ready.panel || g_unloading.load(std::memory_order_acquire) ||
+        !g_primary.unhideThis || !g_primary.wndProcThis ||
+        g_primary.window != taskbar ||
+        g_primary.thread != GetCurrentThreadId() ||
         !g_panelSessionClosedMessage.load(std::memory_order_acquire) ||
         !TrayUI__Hide_Original || !TrayUI_WndProc_Original) {
         return;
@@ -1751,19 +1948,18 @@ void PublishPanelBridgeReady(HWND taskbar) {
 }
 
 void RecordTrayUi(void* received, const wchar_t* source, HWND taskbar) {
-    if (!received || !TrayUI_Unhide_Original || g_taskbarCode.empty()) {
+    if (!g_ready.edge || !received || g_unloading || !TrayUI_Unhide_Original ||
+        g_taskbarCode.empty()) {
         return;
     }
 
     const bool fromWndProc = _wcsicmp(source, L"WndProc") == 0;
-    void* currentTrayUi = g_trayUi.load(std::memory_order_acquire);
+    void* currentTrayUi = g_primary.unhideThis;
     const DWORD currentThreadId = GetCurrentThreadId();
-    const DWORD cachedThreadId =
-        g_primaryTrayUiThreadId.load(std::memory_order_acquire);
-    if (fromWndProc && received == g_primaryWndProcThis && currentTrayUi &&
-        taskbar &&
-        taskbar == g_primaryTaskbar.load(std::memory_order_acquire) &&
-        cachedThreadId && cachedThreadId == currentThreadId) {
+    const DWORD cachedThreadId = g_primary.thread;
+    if (fromWndProc && received == g_primary.wndProcThis && currentTrayUi &&
+        taskbar && taskbar == g_primary.window && cachedThreadId &&
+        cachedThreadId == currentThreadId) {
         // These values were validated when this primary TrayUI context was
         // recorded; stable WndProc messages can skip repeated window lookups.
         PublishPanelBridgeReady(taskbar);
@@ -1776,17 +1972,17 @@ void RecordTrayUi(void* received, const wchar_t* source, HWND taskbar) {
 
     DWORD pid = 0;
     DWORD threadId = GetWindowThreadProcessId(taskbar, &pid);
-    if (pid != GetCurrentProcessId() || threadId != currentThreadId) {
+    if (pid != GetCurrentProcessId() || threadId != currentThreadId ||
+        !TrackWindow(taskbar)) {
         return;
     }
 
-    if (fromWndProc && received == g_failedTrayUiLookupThis) {
+    if (fromWndProc && received == g_primary.failedLookup && !currentTrayUi) {
         return;
     }
 
-    if (!fromWndProc && currentTrayUi &&
-        g_primaryTaskbar.load(std::memory_order_acquire) == taskbar &&
-        g_primaryTrayUiThreadId.load(std::memory_order_acquire) == threadId) {
+    if (!fromWndProc && currentTrayUi && g_primary.window == taskbar &&
+        g_primary.thread == threadId) {
         return;
     }
 
@@ -1794,46 +1990,55 @@ void RecordTrayUi(void* received, const wchar_t* source, HWND taskbar) {
     int bestSlot = -1;
     void* trayUi = FindTrayUiInterface(received, &bestOffset, &bestSlot);
     if (!trayUi) {
-        if (fromWndProc && received != g_primaryWndProcThis && currentTrayUi) {
-            ResetPrimaryTrayUi(taskbar, L"primary TrayUI interface changed");
+        if (fromWndProc && received != g_primary.wndProcThis && currentTrayUi) {
+            ResetPrimaryTrayUi(g_primary.window,
+                               L"primary TrayUI interface changed");
         }
         if (fromWndProc) {
-            g_failedTrayUiLookupThis = received;
+            g_primary.failedLookup = received;
         }
         Trace(L"TrayUI from %s: %p has no Unhide interface nearby", source,
               received);
         return;
     }
 
-    bool contextChanged =
-        currentTrayUi != trayUi ||
-        g_primaryTaskbar.load(std::memory_order_acquire) != taskbar ||
-        g_primaryTrayUiThreadId.load(std::memory_order_acquire) != threadId;
-    if (fromWndProc && g_primaryWndProcThis &&
-        g_primaryWndProcThis != received) {
+    bool contextChanged = currentTrayUi != trayUi ||
+                          g_primary.window != taskbar ||
+                          g_primary.thread != threadId;
+    if (fromWndProc && g_primary.wndProcThis &&
+        g_primary.wndProcThis != received) {
         contextChanged = true;
     }
 
     if (contextChanged) {
+        HWND previous = g_primary.window;
+        if (previous && previous != taskbar) {
+            ResetPrimaryTrayUi(previous, L"primary taskbar replaced");
+            if (g_edgeTaskbar == previous) {
+                StopEdgePoll();
+            }
+        }
+        ResetAttention();
         CancelPendingPanelResume(L"primary TrayUI context changed");
-        g_primaryTrayUiRevision++;
+        g_edgeRequested = false;
+        g_primary.revision = NextId();
         g_lastPrimaryHideThis = nullptr;
         g_lastPrimaryHideTrayUi = nullptr;
         g_lastPrimaryHideEpoch = 0;
         g_lastCompletedPanelEpoch = 0;
-        g_failedTrayUiLookupThis = nullptr;
-        g_primaryWndProcThis = nullptr;
+        g_primary.failedLookup = nullptr;
+        g_primary.wndProcThis = nullptr;
         Trace(L"TrayUI from %s: %p, Unhide interface at %+d (slot %d), "
               L"primary context=%llu",
               source, received, bestOffset, bestSlot,
-              static_cast<unsigned long long>(g_primaryTrayUiRevision));
+              static_cast<unsigned long long>(g_primary.revision));
     }
 
-    g_trayUi.store(trayUi, std::memory_order_release);
-    g_primaryTaskbar.store(taskbar, std::memory_order_release);
-    g_primaryTrayUiThreadId.store(threadId, std::memory_order_release);
+    g_primary.unhideThis = trayUi;
+    g_primary.window = taskbar;
+    g_primary.thread = threadId;
     if (fromWndProc) {
-        g_primaryWndProcThis = received;
+        g_primary.wndProcThis = received;
     }
 
     if (fromWndProc) {
@@ -1848,7 +2053,7 @@ bool HasPanelHold(HWND taskbar) {
 
 bool IsCurrentUnheldPanelEpoch(HWND taskbar, UINT_PTR epoch) {
     if (!taskbar || !epoch || !IsPrimaryTaskbarWindow(taskbar) ||
-        g_primaryTaskbar.load(std::memory_order_acquire) != taskbar ||
+        g_primary.window != taskbar ||
         GetPropW(taskbar, kPanelEpochProperty) !=
             reinterpret_cast<HANDLE>(epoch) ||
         HasPanelHold(taskbar)) {
@@ -1865,10 +2070,10 @@ LRESULT CompletePanelResume(void* wndProcThis, HWND taskbar, UINT_PTR timerId) {
         return 0;
     }
 
-    KillTimer(nullptr, timerId);
+    KillTimer(taskbar, timerId);
     g_pendingPanelResume = {};
 
-    void* trayUi = g_trayUi.load(std::memory_order_acquire);
+    void* trayUi = g_primary.unhideThis;
     DWORD pid = 0;
     DWORD windowThread = GetWindowThreadProcessId(taskbar, &pid);
     const bool currentContext =
@@ -1876,9 +2081,8 @@ LRESULT CompletePanelResume(void* wndProcThis, HWND taskbar, UINT_PTR timerId) {
         pid == GetCurrentProcessId() &&
         taskbar == FindWindowW(L"Shell_TrayWnd", nullptr) &&
         windowThread == GetCurrentThreadId() && TrayUI__Hide_Original &&
-        windowThread ==
-            g_primaryTrayUiThreadId.load(std::memory_order_acquire) &&
-        pending.trayUiRevision == g_primaryTrayUiRevision &&
+        windowThread == g_primary.thread &&
+        pending.trayUiRevision == g_primary.revision &&
         pending.trayUi == trayUi && pending.hideThis &&
         IsTrayUiPointerFor(pending.hideThis, trayUi) &&
         IsTrayUiPointerFor(wndProcThis, trayUi);
@@ -1927,13 +2131,6 @@ LRESULT CompletePanelResume(void* wndProcThis, HWND taskbar, UINT_PTR timerId) {
     return 0;
 }
 
-void CALLBACK PanelResumeTimerProc(HWND, UINT, UINT_PTR timer, DWORD) {
-    if (g_pendingPanelResume.timerId == timer) {
-        CompletePanelResume(g_primaryWndProcThis, g_pendingPanelResume.taskbar,
-                            timer);
-    }
-}
-
 LRESULT HandlePanelSessionClosed(void* wndProcThis,
                                  HWND taskbar,
                                  WPARAM wParam,
@@ -1941,16 +2138,14 @@ LRESULT HandlePanelSessionClosed(void* wndProcThis,
     DWORD pid = 0;
     DWORD windowThread = GetWindowThreadProcessId(taskbar, &pid);
     UINT_PTR epoch = static_cast<UINT_PTR>(wParam);
-    void* trayUi = g_trayUi.load(std::memory_order_acquire);
+    void* trayUi = g_primary.unhideThis;
     const bool validTarget =
         !g_unloading.load(std::memory_order_acquire) && lParam == 0 && epoch &&
         pid == GetCurrentProcessId() &&
         taskbar == FindWindowW(L"Shell_TrayWnd", nullptr) &&
         windowThread == GetCurrentThreadId() &&
-        windowThread ==
-            g_primaryTrayUiThreadId.load(std::memory_order_acquire) &&
-        g_primaryTaskbar.load(std::memory_order_acquire) == taskbar && trayUi &&
-        IsTrayUiPointerFor(wndProcThis, trayUi);
+        windowThread == g_primary.thread && g_primary.window == taskbar &&
+        trayUi && IsTrayUiPointerFor(wndProcThis, trayUi);
     if (!validTarget) {
         Trace(
             L"panel bridge: reject close request hwnd=%p epoch=%llu targetValid=0",
@@ -2001,8 +2196,7 @@ LRESULT HandlePanelSessionClosed(void* wndProcThis,
                              ? static_cast<UINT>(g_settings.hideDelayMs)
                              : kDefaultNativeHideDelayMs;
     void* hideThis = g_lastPrimaryHideThis;
-    const UINT_PTR timerId =
-        SetTimer(nullptr, 0, delayMs, PanelResumeTimerProc);
+    const UINT_PTR timerId = SetTimer(taskbar, NextId(), delayMs, nullptr);
     if (!timerId) {
         Trace(
             L"panel bridge: unable to schedule native resume epoch=%llu error=%lu",
@@ -2010,7 +2204,7 @@ LRESULT HandlePanelSessionClosed(void* wndProcThis,
         return 0;
     }
 
-    g_pendingPanelResume = {taskbar, timerId, epoch, g_primaryTrayUiRevision,
+    g_pendingPanelResume = {taskbar, timerId, epoch, g_primary.revision,
                             trayUi,  hideThis};
     // Consume the exact _Hide call that was suppressed for this epoch. A
     // later close notification must not reuse it for another panel session.
@@ -2028,7 +2222,15 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
                                    WPARAM wParam,
                                    LPARAM lParam,
                                    bool* handled) {
-    RecordTrayUi(pThis, L"WndProc", hWnd);
+    if (message == WM_NCDESTROY) {
+        CleanupWindow(hWnd, Generation(hWnd), true);
+    } else if (message != WM_DESTROY && !g_unloading) {
+        RecordTrayUi(pThis, L"WndProc", hWnd);
+        if (g_settings.revealAlongWholeEdge && !g_edgePollTimer &&
+            g_primary.wndProcThis && hWnd == g_primary.window) {
+            StartEdgePoll(hWnd);
+        }
+    }
 
     if (hWnd == g_edgeTaskbar &&
         (message == WM_DISPLAYCHANGE || message == WM_SETTINGCHANGE ||
@@ -2038,15 +2240,11 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
 
     const UINT closeMessage =
         g_panelSessionClosedMessage.load(std::memory_order_acquire);
-    if (closeMessage && message == closeMessage) {
+    if (g_ready.panel && closeMessage && message == closeMessage) {
         if (handled) {
             *handled = true;
         }
         return HandlePanelSessionClosed(pThis, hWnd, wParam, lParam);
-    }
-
-    if (message == WM_NCDESTROY && IsPrimaryTaskbarWindow(hWnd)) {
-        ResetPrimaryTrayUi(hWnd, L"primary taskbar destroyed");
     }
 
     return TrayUI_WndProc_Original(pThis, hWnd, message, wParam, lParam,
@@ -2060,13 +2258,12 @@ void WINAPI TrayUI__Hide_Hook(void* pThis) {
     DWORD pid = 0;
     DWORD threadId =
         primaryTaskbar ? GetWindowThreadProcessId(primaryTaskbar, &pid) : 0;
-    void* knownTrayUi = g_trayUi.load(std::memory_order_acquire);
+    void* knownTrayUi = g_primary.unhideThis;
     const bool isPrimaryTrayUi =
-        !g_unloading.load(std::memory_order_acquire) && knownTrayUi &&
-        primaryTaskbar && pid == GetCurrentProcessId() &&
-        threadId == GetCurrentThreadId() &&
-        threadId == g_primaryTrayUiThreadId.load(std::memory_order_acquire) &&
-        primaryTaskbar == g_primaryTaskbar.load(std::memory_order_acquire) &&
+        g_ready.panel && !g_unloading.load(std::memory_order_acquire) &&
+        knownTrayUi && primaryTaskbar && pid == GetCurrentProcessId() &&
+        threadId == GetCurrentThreadId() && threadId == g_primary.thread &&
+        primaryTaskbar == g_primary.window &&
         IsTrayUiPointerFor(pThis, knownTrayUi);
 
     if (isPrimaryTrayUi) {
@@ -2089,6 +2286,9 @@ void WINAPI TrayUI__Hide_Hook(void* pThis) {
 
         // This native hide is proceeding normally, so it supersedes any
         // previously suppressed request.
+        if (g_pendingPanelResume.taskbar == primaryTaskbar) {
+            CancelPendingPanelResume(L"native hide started");
+        }
         g_lastPrimaryHideThis = nullptr;
         g_lastPrimaryHideTrayUi = nullptr;
         g_lastPrimaryHideEpoch = 0;
@@ -2120,23 +2320,21 @@ bool IsFullScreenWindow(HWND hWnd, RECT const& monitorRect) {
 constexpr UINT kIdlePollMs = 500;
 constexpr int kShownTicksBeforeIdle = 25;
 constexpr ULONGLONG kEdgePollMetricsWindowMs = 60000;
-UINT g_edgePollInterval = 0;
-int g_shownTicks = 0;
-ULONGLONG g_edgePollCallbacks = 0;
-ULONGLONG g_edgePollMetricsStart = 0;
-
-void CALLBACK EdgePollTimerProc(HWND, UINT, UINT_PTR, DWORD);
+thread_local UINT g_edgePollInterval = 0;
+thread_local int g_shownTicks = 0;
+thread_local ULONGLONG g_edgePollCallbacks = 0;
+thread_local ULONGLONG g_edgePollMetricsStart = 0;
 
 // Same id: SetTimer replaces the interval of the running timer.
 void SetEdgePollInterval(UINT ms) {
     if (g_edgePollTimer && g_edgePollInterval != ms) {
-        g_edgePollTimer =
-            SetTimer(nullptr, g_edgePollTimer, ms, EdgePollTimerProc);
-        g_edgePollInterval = ms;
+        if (SetTimer(g_edgeTaskbar, g_edgePollTimer, ms, nullptr)) {
+            g_edgePollInterval = ms;
+        }
     }
 }
 
-void CALLBACK EdgePollTimerProc(HWND, UINT, UINT_PTR, DWORD) {
+void EdgePollTimerProc() {
     if (g_settings.traceToFile) {
         const ULONGLONG now = GetTickCount64();
         if (!g_edgePollMetricsStart) {
@@ -2170,7 +2368,8 @@ void CALLBACK EdgePollTimerProc(HWND, UINT, UINT_PTR, DWORD) {
     g_shownTicks = 0;
     SetEdgePollInterval(kEdgePollMs);
 
-    if (!g_primaryWndProcThis) {
+    if (!g_primary.wndProcThis || !g_primary.unhideThis ||
+        g_primary.window != taskbar || !Generation(taskbar)) {
         g_edgeRequested = false;
         return;
     }
@@ -2185,7 +2384,8 @@ void CALLBACK EdgePollTimerProc(HWND, UINT, UINT_PTR, DWORD) {
     if (!g_edgeGeometryValid || pt.x != g_edgeGeometryCursor.x ||
         pt.y != g_edgeGeometryCursor.y || monitor != g_edgeGeometryMonitor ||
         !EqualRect(&taskbarRect, &g_edgeGeometryTaskbar)) {
-        MONITORINFO info{sizeof(info)};
+        MONITORINFO info{};
+        info.cbSize = sizeof(info);
         if (!GetMonitorInfoW(monitor, &info)) {
             return;
         }
@@ -2204,35 +2404,33 @@ void CALLBACK EdgePollTimerProc(HWND, UINT, UINT_PTR, DWORD) {
                         pt.y >= monitorRect.bottom - 1 &&
                         pt.y < monitorRect.bottom && pt.x >= monitorRect.left &&
                         pt.x < monitorRect.right;
-    if (!onEdge) {
-        g_edgeRequested = false;
+    HWND under = onEdge ? GetAncestor(WindowFromPoint(pt), GA_ROOT) : nullptr;
+    const bool shellArea = !under || under == taskbar;
+    const bool fullScreen =
+        !shellArea && IsFullScreenWindow(under, monitorRect);
+    if (!MotionPolicy::RequestEdge(onEdge, shellArea, fullScreen,
+                                   g_edgeRequested)) {
+        if (!onEdge || shellArea || fullScreen) {
+            g_edgeRequested = false;
+        }
         return;
     }
-    if (g_edgeRequested) {
-        return;
+    const UINT_PTR generation = Generation(taskbar);
+    SendMessageW(taskbar, WM_NULL, 0, 0);
+    void* tray = g_primary.unhideThis;
+    if (tray && !g_unloading && g_primary.window == taskbar && generation &&
+        generation == Generation(taskbar) &&
+        FindWindowW(L"Shell_TrayWnd", nullptr) == taskbar) {
+        g_edgeRequested = true;
+        TrayUI_Unhide_Original(tray, kUnhideFlagsNone, kUnhideRequestMouse);
     }
-    g_edgeRequested = true;
-
-    HWND under = GetAncestor(WindowFromPoint(pt), GA_ROOT);
-    if (under == taskbar) {
-        // Inside the region: Windows handles it.
-        return;
-    }
-    if (IsFullScreenWindow(under, monitorRect)) {
-        Trace(L"edge (%ld,%ld): full screen window, no reveal", pt.x, pt.y);
-        return;
-    }
-
-    Trace(L"edge (%ld,%ld) outside the taskbar region: unhide", pt.x, pt.y);
-    TrayUI_Unhide_Original(g_trayUi.load(std::memory_order_acquire),
-                           kUnhideFlagsNone, kUnhideRequestMouse);
 }
 
 // Must run on the taskbar UI thread; the timer fires there.
 void StartEdgePoll(HWND taskbar) {
     g_edgeGeometryValid = false;
-    if (!g_settings.revealAlongWholeEdge || !TrayUI_Unhide_Original ||
-        !TrayUI_WndProc_Original) {
+    if (!g_ready.edge || g_unloading || !g_settings.revealAlongWholeEdge ||
+        !Generation(taskbar)) {
         return;
     }
     WCHAR className[32]{};
@@ -2241,8 +2439,11 @@ void StartEdgePoll(HWND taskbar) {
         return;
     }
 
+    if (g_edgeTaskbar && g_edgeTaskbar != taskbar) {
+        StopEdgePoll();
+    }
     g_edgeTaskbar = taskbar;
-    if (!g_primaryWndProcThis) {
+    if (!g_primary.wndProcThis) {
         // After a reload nothing has reached TrayUI::WndProc yet; a no-op
         // message gets it the TrayUI pointer right away.
         SendMessageW(taskbar, WM_NULL, 0, 0);
@@ -2251,16 +2452,21 @@ void StartEdgePoll(HWND taskbar) {
         g_edgeRequested = false;
         g_shownTicks = 0;
         g_edgePollInterval = kEdgePollMs;
-        g_edgePollTimer = SetTimer(nullptr, 0, kEdgePollMs, EdgePollTimerProc);
+        if (Generation(taskbar) && !g_unloading && g_edgeTaskbar == taskbar) {
+            g_edgePollTimer = SetTimer(taskbar, NextId(), kEdgePollMs, nullptr);
+        }
     }
 }
 
 void StopEdgePoll() {
     g_edgeGeometryValid = false;
     if (g_edgePollTimer) {
-        KillTimer(nullptr, g_edgePollTimer);
+        KillTimer(g_edgeTaskbar, g_edgePollTimer);
         g_edgePollTimer = 0;
     }
+    g_edgeTaskbar = nullptr;
+    g_edgeRequested = false;
+    g_edgePollInterval = 0;
 }
 
 void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
@@ -2269,9 +2475,12 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
                                     HMONITOR monitor,
                                     bool show,
                                     bool animate) {
-    if (rect && IsTaskbarWindow(hWnd) &&
-        !g_unloading.load(std::memory_order_acquire) &&
-        GetWindowThreadProcessId(hWnd, nullptr) == GetCurrentThreadId()) {
+    if (!rect || g_unloading || !IsTaskbarWindow(hWnd) || !OwnsWindow(hWnd) ||
+        !TrackWindow(hWnd)) {
+        TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, show, animate);
+        return;
+    }
+    {
         WCHAR className[32]{};
         GetClassNameW(hWnd, className, ARRAYSIZE(className));
         if (_wcsicmp(className, L"Shell_TrayWnd") == 0) {
@@ -2286,9 +2495,19 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
         }
     }
 
+    if (!Generation(hWnd)) {
+        return;
+    }
+    if (!OwnsWindow(GetTaskbarDispatchWindow(hWnd))) {
+        TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, show, animate);
+        return;
+    }
     RECT currentRect{};
-    if (rect) {
-        GetWindowRect(hWnd, &currentRect);
+    if (!GetWindowRect(hWnd, &currentRect)) {
+        TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, show, animate);
+        return;
+    }
+    if (g_settings.traceToFile) {
         Trace(L"SlideWindow this=%p show=%d animate=%d cur=(%ld,%ld,%ld,%ld) "
               L"target=(%ld,%ld,%ld,%ld) pending=%d",
               pThis, show, animate, currentRect.left, currentRect.top,
@@ -2298,18 +2517,12 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
                                    : -1);
     }
 
-    if (!rect || !IsTaskbarWindow(hWnd) ||
-        g_unloading.load(std::memory_order_acquire)) {
-        TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, show, animate);
-        return;
-    }
-
     // Re-entered while a hide pumps messages to commit its animation.
     if (g_syncHide.active) {
-        if (hWnd != g_syncHide.hWnd) {
-            Trace(L"-> native: another taskbar hide is committing");
-            TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, show,
-                                        animate);
+        if (hWnd != g_syncHide.hWnd ||
+            g_syncHide.generation != Generation(hWnd)) {
+            auto other = GetTaskbarMotionTarget(hWnd);
+            SlideNative(pThis, hWnd, rect, monitor, show, false, other.element);
             return;
         }
         if (show) {
@@ -2322,14 +2535,6 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
         return;
     }
 
-    // XAML objects may only be touched from the taskbar UI thread.
-    if (GetWindowThreadProcessId(GetTaskbarDispatchWindow(hWnd), nullptr) !=
-        GetCurrentThreadId()) {
-        Trace(L"-> native: SlideWindow on a non-UI thread");
-        TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, show, animate);
-        return;
-    }
-
     MotionTarget target = GetTaskbarMotionTarget(hWnd);
     if (!target) {
         Trace(L"-> native: no motion target (%s)", g_targetFailure);
@@ -2338,24 +2543,13 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
         return;
     }
 
-    if (!animate) {
-        // Windows sometimes repeats the request without animation while ours
-        // is still running. Keep the running motion instead of snapping.
-        const auto pendingKind = PendingKindFor(hWnd);
-        if (show && pendingKind == PendingKind::RevealSettle) {
-            Trace(L"-> keep running reveal");
-            TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, true,
-                                        false);
-            return;
-        }
-        if (!show && pendingKind == PendingKind::HideCommit &&
-            EqualRect(&g_pendingAnimations[hWnd].endRect, rect)) {
-            Trace(L"-> keep running hide");
-            return;
-        }
+    // An unanimated repeat should not interrupt a running reveal.
+    if (!animate && show && PendingKindFor(hWnd) == PendingKind::RevealSettle) {
+        TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, true, false);
+        return;
     }
 
-    if (!animate || !MotionAllowed() || !currentRect.bottom) {
+    if (!animate || !MotionAllowed() || IsRectEmpty(&currentRect)) {
         Trace(L"-> snap (animate=%d motionAllowed=%d)", animate,
               MotionAllowed());
         SlideNative(pThis, hWnd, rect, monitor, show, false, target.element);
@@ -2413,12 +2607,13 @@ struct AttentionBurst {
 };
 
 // Button group -> its current burst.
-std::unordered_map<void*, AttentionBurst> g_attentionBursts;
+thread_local std::unordered_map<void*, AttentionBurst> g_attentionBursts;
 
 // A reveal request waiting for the flashing change that names its group. A
 // timer applies it if no change follows.
 struct PendingAttentionUnhide {
-    void* trayUi = nullptr;
+    MotionPolicy::Identity identity;
+    MotionPolicy::GroupMatch match;
     int flags = 0;
     int request = 0;
     UINT_PTR timerId = 0;
@@ -2429,10 +2624,9 @@ thread_local bool t_inShouldAutoHideTray = false;
 thread_local bool t_attentionReleased = false;
 
 bool AttentionRevealEnabled() {
-    return g_settings.attentionRevealMs > 0 && TrayUI_Unhide_Native &&
-           CTaskBtnGroup_NotifyFlashingChange_Original &&
-           CTaskBtnGroup_IsFlashing_Original &&
-           !g_unloading.load(std::memory_order_acquire);
+    return g_ready.attention && g_settings.attentionRevealMs > 0 &&
+           g_primary.wndProcThis && !g_unloading &&
+           g_primary.thread == GetCurrentThreadId();
 }
 
 bool AttentionRevealRunning(AttentionBurst const& burst, ULONGLONG now) {
@@ -2451,28 +2645,50 @@ void PruneAttentionBursts(ULONGLONG now) {
     });
 }
 
-std::optional<PendingAttentionUnhide> TakePendingAttentionUnhide() {
-    PendingAttentionUnhide& pending = t_pendingAttentionUnhide;
-    if (!pending.trayUi) {
-        return std::nullopt;
+MotionPolicy::Identity CurrentAttentionIdentity() {
+    HWND taskbar = g_primary.window;
+    if (!AttentionRevealEnabled() || !Generation(taskbar) ||
+        !OwnsWindow(taskbar) ||
+        taskbar != FindWindowW(L"Shell_TrayWnd", nullptr)) {
+        return {};
     }
+    return {reinterpret_cast<std::uintptr_t>(taskbar), GetCurrentThreadId(),
+            g_primary.revision,
+            reinterpret_cast<std::uintptr_t>(g_primary.unhideThis)};
+}
+
+PendingAttentionUnhide TakePendingAttentionUnhide() {
+    auto pending = std::exchange(t_pendingAttentionUnhide, {});
     if (pending.timerId) {
-        KillTimer(nullptr, pending.timerId);
+        KillTimer(reinterpret_cast<HWND>(pending.identity.window),
+                  pending.timerId);
     }
-    PendingAttentionUnhide taken = pending;
-    pending = {};
-    return taken;
+    return pending;
 }
 
-void ApplyPendingAttentionUnhide() {
-    if (auto pending = TakePendingAttentionUnhide()) {
-        TrayUI_Unhide_Native(pending->trayUi, pending->flags, pending->request);
-    }
+void ResetAttention() {
+    TakePendingAttentionUnhide();
+    g_attentionBursts.clear();
 }
 
-void CALLBACK PendingAttentionUnhideTimerProc(HWND, UINT, UINT_PTR, DWORD) {
-    Trace(L"attention reveal request: no flashing change followed, applied");
-    ApplyPendingAttentionUnhide();
+void ApplyPendingAttentionUnhide(bool allowSuppression) {
+    auto pending = TakePendingAttentionUnhide();
+    if (!pending.timerId ||
+        !MotionPolicy::CanDeliver(pending.identity, CurrentAttentionIdentity(),
+                                  g_unloading.load())) {
+        return;
+    }
+
+    auto group = reinterpret_cast<void*>(pending.match.group);
+    auto it = g_attentionBursts.find(group);
+    if (allowSuppression && it != g_attentionBursts.end() &&
+        pending.match.Suppress(
+            reinterpret_cast<std::uintptr_t>(it->first),
+            !AttentionRevealRunning(it->second, GetTickCount64()))) {
+        return;
+    }
+    TrayUI_Unhide_Native(reinterpret_cast<void*>(pending.identity.tray),
+                         pending.flags, pending.request);
 }
 
 void WINAPI TrayUI_Unhide_Hook(void* pThis, int flags, int request) {
@@ -2480,57 +2696,65 @@ void WINAPI TrayUI_Unhide_Hook(void* pThis, int flags, int request) {
         TrayUI_Unhide_Native(pThis, flags, request);
         return;
     }
-
-    ApplyPendingAttentionUnhide();
-    PendingAttentionUnhide& pending = t_pendingAttentionUnhide;
-    pending.trayUi = pThis;
-    pending.flags = flags;
-    pending.request = request;
-    pending.timerId = SetTimer(nullptr, 0, USER_TIMER_MINIMUM,
-                               PendingAttentionUnhideTimerProc);
-    if (!pending.timerId) {
-        ApplyPendingAttentionUnhide();
+    auto identity = CurrentAttentionIdentity();
+    if (!identity.tray ||
+        identity.tray != reinterpret_cast<std::uintptr_t>(pThis)) {
+        TrayUI_Unhide_Native(pThis, flags, request);
+        return;
     }
+    if (t_pendingAttentionUnhide.timerId) {
+        // Overlapping requests cannot be matched reliably.
+        ApplyPendingAttentionUnhide(false);
+        if (!MotionPolicy::CanDeliver(identity, CurrentAttentionIdentity(),
+                                      g_unloading.load())) {
+            return;
+        }
+        TrayUI_Unhide_Native(pThis, flags, request);
+        return;
+    }
+    UINT_PTR timer = SetTimer(reinterpret_cast<HWND>(identity.window), NextId(),
+                              USER_TIMER_MINIMUM, nullptr);
+    if (!timer) {
+        TrayUI_Unhide_Native(pThis, flags, request);
+        return;
+    }
+    t_pendingAttentionUnhide = {identity, {}, flags, request, timer};
 }
 
 void WINAPI CTaskBtnGroup_NotifyFlashingChange_Hook(void* pThis,
                                                     void* taskItem) {
-    auto pending = TakePendingAttentionUnhide();
     if (!AttentionRevealEnabled()) {
-        if (pending) {
-            TrayUI_Unhide_Native(pending->trayUi, pending->flags,
-                                 pending->request);
-        }
         CTaskBtnGroup_NotifyFlashingChange_Original(pThis, taskItem);
         return;
     }
 
+    const auto identity = CurrentAttentionIdentity();
+    if (!identity.tray) {
+        CTaskBtnGroup_NotifyFlashingChange_Original(pThis, taskItem);
+        return;
+    }
     const ULONGLONG now = GetTickCount64();
     PruneAttentionBursts(now);
     auto [it, newBurst] = g_attentionBursts.try_emplace(pThis);
-    AttentionBurst& burst = it->second;
     if (newBurst) {
-        burst.revealStart = now;
+        it->second.revealStart = now;
     }
-    burst.lastChange = now;
-
-    if (pending) {
-        if (AttentionRevealRunning(burst, now)) {
-            Trace(L"attention reveal for group %p: %s", pThis,
-                  newBurst ? L"starts" : L"running");
-            TrayUI_Unhide_Native(pending->trayUi, pending->flags,
-                                 pending->request);
-        } else {
-            Trace(L"attention reveal request dropped: group %p already "
-                  L"revealed in this burst",
-                  pThis);
+    it->second.lastChange = now;
+    auto& pending = t_pendingAttentionUnhide;
+    if (pending.timerId && pending.identity == identity) {
+        pending.match.Observe(reinterpret_cast<std::uintptr_t>(pThis));
+        if (pending.match.ambiguous ||
+            AttentionRevealRunning(it->second, now)) {
+            ApplyPendingAttentionUnhide(false);
         }
     }
 
     CTaskBtnGroup_NotifyFlashingChange_Original(pThis, taskItem);
 
     // A group that stopped flashing starts a new burst with its next flash.
-    if (!CTaskBtnGroup_IsFlashing_Original(pThis)) {
+    if (MotionPolicy::CanDeliver(identity, CurrentAttentionIdentity(),
+                                 g_unloading.load()) &&
+        !CTaskBtnGroup_IsFlashing_Original(pThis)) {
         g_attentionBursts.erase(pThis);
     }
 }
@@ -2541,10 +2765,9 @@ BOOL WINAPI CTaskBtnGroup_IsFlashing_Hook(void* pThis) {
         return flashing;
     }
 
-    // A group without a burst has been flashing since before the mod loaded
-    // or for longer than a burst lasts.
+    // Unknown groups retain native behavior until a change identifies them.
     auto it = g_attentionBursts.find(pThis);
-    if (it != g_attentionBursts.end() &&
+    if (it == g_attentionBursts.end() ||
         AttentionRevealRunning(it->second, GetTickCount64())) {
         return flashing;
     }
@@ -2553,14 +2776,18 @@ BOOL WINAPI CTaskBtnGroup_IsFlashing_Hook(void* pThis) {
 }
 
 bool WINAPI TrayUI__ShouldAutoHideTray_Hook(void* pThis, void* telemetry) {
-    t_inShouldAutoHideTray = true;
-    t_attentionReleased = false;
+    const bool previousCheck =
+        std::exchange(t_inShouldAutoHideTray,
+                      AttentionRevealEnabled() &&
+                          IsTrayUiPointerFor(pThis, g_primary.unhideThis));
+    const bool previousRelease = std::exchange(t_attentionReleased, false);
     const bool shouldHide =
         TrayUI__ShouldAutoHideTray_Original(pThis, telemetry);
-    t_inShouldAutoHideTray = false;
+    t_inShouldAutoHideTray = previousCheck;
     if (shouldHide && t_attentionReleased) {
         Trace(L"attention reveal over: hide while a button flashes");
     }
+    t_attentionReleased = previousRelease;
     return shouldHide;
 }
 
@@ -2575,7 +2802,7 @@ UINT_PTR WINAPI SetTimer_Hook(HWND hWnd,
                               UINT_PTR nIDEvent,
                               UINT uElapse,
                               TIMERPROC lpTimerFunc) {
-    if (hWnd &&
+    if (g_ready.delays && hWnd &&
         (nIDEvent == kTrayUITimerHide || nIDEvent == kTrayUITimerUnhide) &&
         !g_unloading.load(std::memory_order_acquire) && IsTaskbarWindow(hWnd)) {
         const int delay = nIDEvent == kTrayUITimerUnhide
@@ -2593,54 +2820,89 @@ UINT_PTR WINAPI SetTimer_Hook(HWND hWnd,
 // UI-thread helpers.
 // -----------------------------------------------------------------------------
 
-using RunFromWindowThreadProc_t = void(WINAPI*)(PVOID parameter);
+// Nested message pumps can run cleanup before an outer UI callback returns.
+// Stop new entries by removing subclasses and hooks, then drain those outer frames.
+std::atomic<unsigned> g_uiCallbacks{0};
 
-bool RunFromWindowThread(HWND hWnd,
-                         RunFromWindowThreadProc_t proc,
-                         PVOID procParam) {
-    static const UINT registeredMsg =
-        RegisterWindowMessageW(L"Windhawk_RunFromWindowThread_" WH_MOD_ID);
+struct UiCallback {
+    UiCallback() {
+        ++g_uiCallbacks;
+    }
 
-    struct Param {
-        RunFromWindowThreadProc_t proc;
-        PVOID param;
-        bool ran;
-    };
+    ~UiCallback() {
+        --g_uiCallbacks;
+    }
+};
 
-    DWORD threadId = GetWindowThreadProcessId(hWnd, nullptr);
-    if (!threadId) {
+void ApplyInitialStateOnUiThread(HWND window);
+
+// Dispatch is serialized: initialization, retry worker, then unload after
+// joining the worker. Only a one-use id and generation cross the queue.
+bool DispatchWindowWork(HWND window, UINT_PTR cleanupGeneration = 0) {
+    static const UINT message =
+        RegisterWindowMessageW(L"Windhawk.MotionDispatch." WH_MOD_ID);
+    static std::atomic<UINT_PTR> requested{0};
+    static std::atomic<UINT_PTR> completed{0};
+    DWORD pid = 0;
+    DWORD thread = GetWindowThreadProcessId(window, &pid);
+    if (!message || !thread || pid != GetCurrentProcessId()) {
         return false;
     }
-
-    if (threadId == GetCurrentThreadId()) {
-        proc(procParam);
-        return true;
+    if (thread == GetCurrentThreadId()) {
+        if (cleanupGeneration) {
+            CleanupWindow(window, cleanupGeneration, false);
+            return !Generation(window);
+        }
+        ApplyInitialStateOnUiThread(window);
+        return Generation(window) != 0;
     }
-
     HHOOK hook = SetWindowsHookExW(
         WH_CALLWNDPROC,
         [](int code, WPARAM wParam, LPARAM lParam) -> LRESULT {
+            UiCallback active;
             if (code == HC_ACTION) {
-                const CWPSTRUCT* cwp =
-                    reinterpret_cast<const CWPSTRUCT*>(lParam);
-                if (cwp->message == registeredMsg) {
-                    auto* p = reinterpret_cast<Param*>(cwp->lParam);
-                    p->ran = true;
-                    p->proc(p->param);
+                const auto* call = reinterpret_cast<const CWPSTRUCT*>(lParam);
+                UINT_PTR id = call->wParam;
+                if (call->message == message && id &&
+                    requested.compare_exchange_strong(id, 0) &&
+                    OwnsWindow(call->hwnd) && IsTaskbarWindow(call->hwnd)) {
+                    const UINT_PTR generation = call->lParam;
+                    if (generation && g_unloading) {
+                        CleanupWindow(call->hwnd, generation, false);
+                        if (!Generation(call->hwnd)) {
+                            completed.store(id);
+                        }
+                    } else if (!generation && !g_unloading) {
+                        ApplyInitialStateOnUiThread(call->hwnd);
+                        if (Generation(call->hwnd)) {
+                            completed.store(id);
+                        }
+                    }
                 }
             }
             return CallNextHookEx(nullptr, code, wParam, lParam);
         },
-        nullptr, threadId);
-
+        nullptr, thread);
     if (!hook) {
         return false;
     }
-
-    Param param{proc, procParam, false};
-    SendMessageW(hWnd, registeredMsg, 0, reinterpret_cast<LPARAM>(&param));
+    const UINT_PTR id = NextId();
+    requested.store(id);
+    if (cleanupGeneration) {
+        SendMessageW(window, message, id,
+                     static_cast<LPARAM>(cleanupGeneration));
+    } else {
+        // A retry must not wait indefinitely for an unresponsive taskbar.
+        // A late receiver sees a cancelled id. An already running callback
+        // owns no caller memory and is drained before the DLL is released.
+        constexpr UINT kInitTimeoutMs = 2000;
+        SendMessageTimeoutW(window, message, id, 0,
+                            SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, kInitTimeoutMs,
+                            nullptr);
+    }
+    requested.store(0);
     UnhookWindowsHookEx(hook);
-    return param.ran;
+    return completed.load() == id;
 }
 
 std::vector<HWND> EnumerateTaskbars() {
@@ -2665,16 +2927,23 @@ std::vector<HWND> EnumerateTaskbars() {
 // Brings the content to the resting state matching the taskbar's current
 // position. Also repairs leftovers of earlier versions (a translation stuck
 // mid-way, or an OpacityTransition).
-void WINAPI ApplyInitialStateOnUiThread(PVOID parameter) {
-    HWND hWnd = reinterpret_cast<HWND>(parameter);
+void ApplyInitialStateOnUiThread(HWND hWnd) {
+    if (!IsTaskbarWindow(hWnd) || !TrackWindow(hWnd)) {
+        return;
+    }
 
     if (IsPrimaryTaskbarWindow(hWnd)) {
         // Drop any readiness marker left by an interrupted prior load. The
         // WndProc hook republishes it only after discovering this TrayUI.
         RemovePropW(hWnd, kPanelBridgeReadyProperty);
-        if (!g_primaryWndProcThis) {
+        if (g_ready.edge) {
             SendMessageW(hWnd, WM_NULL, 0, 0);
         }
+        StartEdgePoll(hWnd);
+    }
+    if (!Generation(hWnd) || !OwnsWindow(GetTaskbarDispatchWindow(hWnd)) ||
+        g_unloading || PendingKindFor(hWnd) || g_syncHide.active) {
+        return;
     }
 
     MotionTarget target = GetTaskbarMotionTarget(hWnd);
@@ -2691,63 +2960,152 @@ void WINAPI ApplyInitialStateOnUiThread(PVOID parameter) {
     } catch (...) {
     }
     SetRestingState(hWnd, target.element, !hidden);
-
-    StartEdgePoll(hWnd);
 }
 
-void WINAPI CleanupTaskbarOnUiThread(PVOID parameter) {
-    HWND hWnd = reinterpret_cast<HWND>(parameter);
+UINT g_cleanupMessage = 0;
 
-    // Its timer would outlive the mod.
-    ApplyPendingAttentionUnhide();
-
-    if (IsPrimaryTaskbarWindow(hWnd)) {
-        ResetPrimaryTrayUi(hWnd, L"mod unload");
-        RemovePropW(hWnd, kPanelBridgeReadyProperty);
+void CleanupWindow(HWND window, UINT_PTR generation, bool destroying) {
+    if (!generation || Generation(window) != generation) {
+        return;
     }
-
-    if (hWnd == g_edgeTaskbar) {
+    // Keep a tombstone during COM calls so nested messages cannot reattach.
+    g_generations[window] = 0;
+    const bool removed =
+        RemoveWindowSubclass(window, MotionSubclass, generation);
+    if (!removed && !destroying) {
+        Wh_Log(L"failed to detach motion subclass from %p", window);
+    }
+    g_primary.failedLookup = nullptr;
+    if (window == g_edgeTaskbar) {
         StopEdgePoll();
     }
-
-    auto it = g_pendingAnimations.find(hWnd);
-    if (it != g_pendingAnimations.end()) {
-        PendingAnimation pending = std::move(it->second);
-        g_pendingAnimations.erase(it);
-        if (pending.timerId) {
-            KillTimer(nullptr, pending.timerId);
-        }
-
-        if (pending.kind == PendingKind::HideCommit &&
-            TrayUI_SlideWindow_Original) {
-            TrayUI_SlideWindow_Original(pending.trayUi, pending.hWnd,
-                                        &pending.endRect, pending.monitor,
-                                        false, false);
-        }
-
-        StopPendingAnimations(pending);
+    if (window == g_primary.window) {
+        ResetPrimaryTrayUi(window, L"window cleanup");
     }
-
-    if (MotionTarget target = GetTaskbarMotionTarget(hWnd)) {
-        try {
-            target.element.Translation({0.0f, 0.0f, 0.0f});
-            target.element.Opacity(1.0);
-        } catch (...) {
-        }
-        StopTrayPop(hWnd);
+    if (g_syncHide.active && g_syncHide.hWnd == window &&
+        g_syncHide.generation == generation) {
+        g_syncHide.revealRequested = false;
+        g_syncHide.trayUi = nullptr;
     }
-
-    g_rendered.erase(hWnd);
-    StopScalePop(hWnd);
-
-    // Release the compositor on its own thread.
-    g_compositor = nullptr;
+    CancelPendingAnimation(window, true);
+    StopScalePop(window);
+    if (!destroying && OwnsWindow(GetTaskbarDispatchWindow(window))) {
+        if (auto target = GetTaskbarMotionTarget(window)) {
+            SetRestingState(window, target.element, true);
+        }
+    }
+    g_rendered.erase(window);
+    g_compositors.erase(window);
+    if (!removed && !destroying) {
+        g_generations[window] = generation;
+        return;
+    }
+    g_generations.erase(window);
+    std::lock_guard lock(g_ownerMutex);
+    auto it = g_owners.find(window);
+    if (it != g_owners.end() && it->second.generation == generation) {
+        g_owners.erase(it);
+    }
 }
 
-void ForEachTaskbarOnUiThread(RunFromWindowThreadProc_t proc) {
-    for (HWND taskbarWnd : EnumerateTaskbars()) {
-        RunFromWindowThread(GetTaskbarDispatchWindow(taskbarWnd), proc,
-                            taskbarWnd);
+// HWND timers use no DLL callback. Late WM_TIMER messages carry only an
+// opaque id and cannot invoke a removed subclass or consume another request.
+LRESULT CALLBACK MotionSubclass(HWND window,
+                                UINT message,
+                                WPARAM wParam,
+                                LPARAM lParam,
+                                UINT_PTR generation,
+                                DWORD_PTR) {
+    UiCallback active;
+    if (Generation(window) == generation) {
+        if (message == WM_NCDESTROY) {
+            CleanupWindow(window, generation, true);
+        } else if (message == g_cleanupMessage && g_unloading &&
+                   wParam == generation) {
+            CleanupWindow(window, generation, false);
+            return 1;
+        } else if (message == WM_TIMER && wParam && !lParam && !g_unloading) {
+            if (window == g_edgeTaskbar && wParam == g_edgePollTimer) {
+                EdgePollTimerProc();
+                return 0;
+            }
+            if (window == g_pendingPanelResume.taskbar &&
+                wParam == g_pendingPanelResume.timerId) {
+                // Timer messages are intercepted before TrayUI::WndProc.
+                // Refresh its identity before consuming a saved interface.
+                SendMessageW(window, WM_NULL, 0, 0);
+                return CompletePanelResume(g_primary.wndProcThis, window,
+                                           wParam);
+            }
+            if (wParam == t_pendingAttentionUnhide.timerId &&
+                window == reinterpret_cast<HWND>(
+                              t_pendingAttentionUnhide.identity.window)) {
+                SendMessageW(window, WM_NULL, 0, 0);
+                if (wParam == t_pendingAttentionUnhide.timerId &&
+                    Generation(window) == generation) {
+                    ApplyPendingAttentionUnhide(true);
+                }
+                return 0;
+            }
+            if (AnimationTimerProc(window, wParam)) {
+                return 0;
+            }
+        }
+    }
+    return DefSubclassProc(window, message, wParam, lParam);
+}
+
+bool InitializeTaskbars() {
+    bool complete = true;
+    auto windows = EnumerateTaskbars();
+    for (HWND window : windows) {
+        if (g_unloading || !DispatchWindowWork(window)) {
+            complete = false;
+            continue;
+        }
+        std::lock_guard lock(g_ownerMutex);
+        if (!g_owners.contains(window)) {
+            complete = false;
+        }
+    }
+    return complete && !windows.empty();
+}
+
+void CleanupTrackedWindows() {
+    std::unordered_map<HWND, WindowOwner> owners;
+    {
+        std::lock_guard lock(g_ownerMutex);
+        owners = g_owners;
+    }
+    for (auto const& [window, owner] : owners) {
+        DWORD pid = 0;
+        if (GetWindowThreadProcessId(window, &pid) == owner.thread &&
+            pid == GetCurrentProcessId()) {
+            SendMessageW(window, g_cleanupMessage, owner.generation, 0);
+            bool stillTracked = false;
+            {
+                std::lock_guard lock(g_ownerMutex);
+                auto it = g_owners.find(window);
+                stillTracked = it != g_owners.end() &&
+                               it->second.generation == owner.generation;
+            }
+            // A subclass above ours can swallow registered messages.
+            if (stillTracked &&
+                GetWindowThreadProcessId(window, &pid) == owner.thread &&
+                pid == GetCurrentProcessId()) {
+                DispatchWindowWork(window, owner.generation);
+            }
+        }
+    }
+    size_t remaining = 0;
+    {
+        std::lock_guard lock(g_ownerMutex);
+        remaining = g_owners.size();
+    }
+    if (!remaining) {
+        Trace(L"cleanup complete");
+    } else {
+        Wh_Log(L"cleanup incomplete for %zu taskbar windows", remaining);
     }
 }
 
@@ -2793,151 +3151,268 @@ void LoadSettings() {
     g_settings.traceToFile = Wh_GetIntSetting(L"traceToFile") != 0;
 }
 
-enum class SymbolHookResult {
-    Hooked,
-    // No symbol could be resolved, typically because the symbols of an updated
-    // taskbar.dll couldn't be downloaded yet. Nothing has been hooked.
-    Unavailable,
-    Failed,
+// Resolve addresses separately from hook registration. Retries only write
+// this private table. Published addresses and trampolines are immutable.
+struct TaskbarSymbols {
+    decltype(CTaskBand_ITaskListWndSite_vftable) primarySite = nullptr;
+    decltype(CSecondaryTaskBand_ITaskListWndSite_vftable) secondarySite =
+        nullptr;
+    decltype(CTaskBand_GetTaskbarHost_Original) primaryHost = nullptr;
+    decltype(TaskbarHost_FrameHeight_Original) frameHeight = nullptr;
+    decltype(CSecondaryTaskBand_GetTaskbarHost_Original) secondaryHost =
+        nullptr;
+    decltype(std__Ref_count_base__Decref_Original) decref = nullptr;
+    decltype(TrayUI_SlideWindow_Original) slide = nullptr;
+    decltype(TrayUI__Hide_Original) hide = nullptr;
+    decltype(TrayUI_Unhide_Original) unhide = nullptr;
+    decltype(TrayUI_WndProc_Original) wndProc = nullptr;
+    decltype(TrayUI__ShouldAutoHideTray_Original) shouldHide = nullptr;
+    decltype(CTaskBtnGroup_IsFlashing_Original) flashing = nullptr;
+    decltype(CTaskBtnGroup_NotifyFlashingChange_Original) notify = nullptr;
 };
 
-SymbolHookResult HookTaskbarSymbols() {
-    HMODULE module =
-        LoadLibraryExW(L"taskbar.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!module) {
-        Wh_Log(L"couldn't load taskbar.dll");
-        return SymbolHookResult::Failed;
-    }
-    RecordTaskbarImage(module);
+struct HookRegistrations {
+    bool setTimer = false;
+    bool slide = false;
+    bool wndProc = false;
+    bool hide = false;
+    bool shouldHide = false;
+    bool flashing = false;
+    bool notify = false;
+    bool unhide = false;
+};
 
+HMODULE g_taskbarModule = nullptr;
+TaskbarSymbols g_symbols;
+HookRegistrations g_registered;
+bool g_operationsPending = false;
+bool g_uiInitialized = false;
+
+// Windhawk writes the trampoline into *pOriginalFunction later during
+// Wh_ApplyHookOperations(), so the pointer passed here MUST be a persistent
+// global variable (never a local stack variable).
+template <typename Function>
+void RegisterOnce(Function target,
+                  Function hook,
+                  Function& original,
+                  bool& registered) {
+    if (!target || registered || g_unloading) {
+        return;
+    }
+    if (WindhawkUtils::SetFunctionHook(target, hook, &original)) {
+        registered = true;
+        g_operationsPending = true;
+    } else {
+        Wh_Log(L"hook registration failed at %p",
+               reinterpret_cast<void*>(target));
+    }
+}
+
+void HookTaskbarSymbols() {
+    RegisterOnce(&SetTimer, SetTimer_Hook, SetTimer_Original,
+                 g_registered.setTimer);
+    if (!g_taskbarModule) {
+        g_taskbarModule = LoadLibraryExW(L"taskbar.dll", nullptr,
+                                         LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!g_taskbarModule) {
+            Wh_Log(L"couldn't load taskbar.dll");
+            return;
+        }
+        RecordTaskbarImage(g_taskbarModule);
+    }
+    auto& symbols = g_symbols;
     WindhawkUtils::SYMBOL_HOOK hooks[] = {
         {
             {LR"(const CTaskBand::`vftable'{for `ITaskListWndSite'})"},
-            &CTaskBand_ITaskListWndSite_vftable,
+            &symbols.primarySite,
+            nullptr,
+            true,
         },
         {
             {LR"(const CSecondaryTaskBand::`vftable'{for `ITaskListWndSite'})"},
-            &CSecondaryTaskBand_ITaskListWndSite_vftable,
+            &symbols.secondarySite,
             nullptr,
             true,
         },
         {
             {LR"(public: virtual class std::shared_ptr<class TaskbarHost> __cdecl CTaskBand::GetTaskbarHost(void)const )"},
-            &CTaskBand_GetTaskbarHost_Original,
+            &symbols.primaryHost,
+            nullptr,
+            true,
         },
         {
             {LR"(public: int __cdecl TaskbarHost::FrameHeight(void)const )"},
-            &TaskbarHost_FrameHeight_Original,
+            &symbols.frameHeight,
+            nullptr,
+            true,
         },
         {
             {LR"(public: virtual class std::shared_ptr<class TaskbarHost> __cdecl CSecondaryTaskBand::GetTaskbarHost(void)const )"},
-            &CSecondaryTaskBand_GetTaskbarHost_Original,
+            &symbols.secondaryHost,
             nullptr,
             true,
         },
         {
             {LR"(public: void __cdecl std::_Ref_count_base::_Decref(void))"},
-            &std__Ref_count_base__Decref_Original,
+            &symbols.decref,
+            nullptr,
+            true,
         },
         {
             {LR"(public: virtual void __cdecl TrayUI::SlideWindow(struct HWND__ *,struct tagRECT const *,struct HMONITOR__ *,bool,bool))"},
-            &TrayUI_SlideWindow_Original,
-            TrayUI_SlideWindow_Hook,
+            &symbols.slide,
+            nullptr,
+            true,
         },
         {
             {LR"(public: void __cdecl TrayUI::_Hide(void))"},
-            &TrayUI__Hide_Original,
-            TrayUI__Hide_Hook,
+            &symbols.hide,
+            nullptr,
             true,
         },
         {
             {LR"(public: virtual void __cdecl TrayUI::Unhide(enum TrayCommon::TrayUnhideFlags,enum TrayCommon::UnhideRequest))"},
-            &TrayUI_Unhide_Original,
+            &symbols.unhide,
             nullptr,
             true,
         },
         {
             {LR"(public: virtual __int64 __cdecl TrayUI::WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64,bool *))"},
-            &TrayUI_WndProc_Original,
-            TrayUI_WndProc_Hook,
+            &symbols.wndProc,
+            nullptr,
             true,
         },
         {
             {LR"(public: bool __cdecl TrayUI::_ShouldAutoHideTray(class AutoHideTelemetry::TaskbarAutoHideTelemetry::AutoHideOnTaskbarHide))"},
-            &TrayUI__ShouldAutoHideTray_Original,
-            TrayUI__ShouldAutoHideTray_Hook,
+            &symbols.shouldHide,
+            nullptr,
             true,
         },
         {
             {LR"(public: virtual int __cdecl CTaskBtnGroup::IsFlashing(void))"},
-            &CTaskBtnGroup_IsFlashing_Original,
-            CTaskBtnGroup_IsFlashing_Hook,
+            &symbols.flashing,
+            nullptr,
             true,
         },
         {
             {LR"(public: virtual void __cdecl CTaskBtnGroup::NotifyFlashingChange(struct ITaskItem *))"},
-            &CTaskBtnGroup_NotifyFlashingChange_Original,
-            CTaskBtnGroup_NotifyFlashingChange_Hook,
+            &symbols.notify,
+            nullptr,
             true,
         },
     };
 
-    if (!WindhawkUtils::HookSymbols(module, hooks, ARRAYSIZE(hooks))) {
-        const void* resolved[] = {
-            CTaskBand_ITaskListWndSite_vftable,
-            CSecondaryTaskBand_ITaskListWndSite_vftable,
-            reinterpret_cast<const void*>(CTaskBand_GetTaskbarHost_Original),
-            TaskbarHost_FrameHeight_Original,
-            reinterpret_cast<const void*>(
-                CSecondaryTaskBand_GetTaskbarHost_Original),
-            reinterpret_cast<const void*>(std__Ref_count_base__Decref_Original),
-            reinterpret_cast<const void*>(TrayUI_SlideWindow_Original),
-            reinterpret_cast<const void*>(TrayUI__Hide_Original),
-            reinterpret_cast<const void*>(TrayUI_Unhide_Original),
-            reinterpret_cast<const void*>(TrayUI_WndProc_Original),
-            reinterpret_cast<const void*>(TrayUI__ShouldAutoHideTray_Original),
-            reinterpret_cast<const void*>(CTaskBtnGroup_IsFlashing_Original),
-            reinterpret_cast<const void*>(
-                CTaskBtnGroup_NotifyFlashingChange_Original),
-        };
-        if (std::ranges::all_of(resolved, [](const void* p) {
-                return !p;
-            })) {
-            Wh_Log(L"taskbar.dll symbols unavailable");
-            return SymbolHookResult::Unavailable;
+    if (!WindhawkUtils::HookSymbols(g_taskbarModule, hooks, ARRAYSIZE(hooks))) {
+        Wh_Log(L"taskbar.dll symbol lookup incomplete");
+    }
+    if (g_unloading) {
+        return;
+    }
+    if (symbols.frameHeight &&
+        !TaskbarElementOffset(static_cast<const BYTE*>(symbols.frameHeight))) {
+        Wh_Log(L"unknown FrameHeight ABI, keeping native slide");
+    }
+    if (!TaskbarHost_FrameHeight_Original && symbols.decref &&
+        TaskbarElementOffset(static_cast<const BYTE*>(symbols.frameHeight))) {
+        TaskbarHost_FrameHeight_Original = symbols.frameHeight;
+        std__Ref_count_base__Decref_Original = symbols.decref;
+    }
+    if (TaskbarHost_FrameHeight_Original) {
+        if (!CTaskBand_GetTaskbarHost_Original && symbols.primarySite &&
+            symbols.primaryHost) {
+            CTaskBand_ITaskListWndSite_vftable = symbols.primarySite;
+            CTaskBand_GetTaskbarHost_Original = symbols.primaryHost;
         }
-        Wh_Log(L"taskbar.dll symbol hook failed");
-        return SymbolHookResult::Failed;
+        if (!CSecondaryTaskBand_GetTaskbarHost_Original &&
+            symbols.secondarySite && symbols.secondaryHost) {
+            CSecondaryTaskBand_ITaskListWndSite_vftable = symbols.secondarySite;
+            CSecondaryTaskBand_GetTaskbarHost_Original = symbols.secondaryHost;
+        }
+        if (CTaskBand_GetTaskbarHost_Original ||
+            CSecondaryTaskBand_GetTaskbarHost_Original) {
+            RegisterOnce(symbols.slide, TrayUI_SlideWindow_Hook,
+                         TrayUI_SlideWindow_Original, g_registered.slide);
+        }
     }
-
-    // Hooked by address so that TrayUI_Unhide_Original stays the function's
-    // own address.
-    if (TrayUI_Unhide_Original &&
-        !WindhawkUtils::SetFunctionHook(TrayUI_Unhide_Original,
-                                        TrayUI_Unhide_Hook,
-                                        &TrayUI_Unhide_Native)) {
-        Wh_Log(L"TrayUI::Unhide hook failed");
-        TrayUI_Unhide_Native = nullptr;
+    if (symbols.unhide && symbols.wndProc) {
+        if (!TrayUI_Unhide_Original) {
+            TrayUI_Unhide_Original = symbols.unhide;
+        }
+        RegisterOnce(symbols.wndProc, TrayUI_WndProc_Hook,
+                     TrayUI_WndProc_Original, g_registered.wndProc);
+        RegisterOnce(symbols.hide, TrayUI__Hide_Hook, TrayUI__Hide_Original,
+                     g_registered.hide);
+        if (symbols.shouldHide && symbols.flashing && symbols.notify) {
+            RegisterOnce(symbols.shouldHide, TrayUI__ShouldAutoHideTray_Hook,
+                         TrayUI__ShouldAutoHideTray_Original,
+                         g_registered.shouldHide);
+            RegisterOnce(symbols.flashing, CTaskBtnGroup_IsFlashing_Hook,
+                         CTaskBtnGroup_IsFlashing_Original,
+                         g_registered.flashing);
+            RegisterOnce(symbols.notify,
+                         CTaskBtnGroup_NotifyFlashingChange_Hook,
+                         CTaskBtnGroup_NotifyFlashingChange_Original,
+                         g_registered.notify);
+            RegisterOnce(TrayUI_Unhide_Original, TrayUI_Unhide_Hook,
+                         TrayUI_Unhide_Native, g_registered.unhide);
+        }
     }
-
-    return SymbolHookResult::Hooked;
 }
 
-// -----------------------------------------------------------------------------
-// Symbol retry. A Windows update can replace taskbar.dll, whose symbols
-// Windhawk must then download. When that fails at sign-in, typically before
-// the network is up, Windhawk doesn't retry a mod whose init failed, so the
-// taskbar kept Windows' own animation until the mod was reloaded. When no
-// symbol could be resolved, the mod stays loaded without hooks and retries in
-// the background, then applies its hooks and the initial state.
-// -----------------------------------------------------------------------------
+// Called after Windhawk applies init hooks, or after a successful explicit
+// apply on the retry thread. Never publish a partially installed feature.
+void PublishCapabilities() {
+    g_operationsPending = false;
+    const bool primary =
+        TrayUI_SlideWindow_Original && CTaskBand_GetTaskbarHost_Original;
+    const bool secondary = TrayUI_SlideWindow_Original &&
+                           CSecondaryTaskBand_GetTaskbarHost_Original;
+    const bool edge = TrayUI_WndProc_Original && TrayUI_Unhide_Original;
+    const bool panel =
+        edge && TrayUI__Hide_Original && g_panelSessionClosedMessage.load();
+    const bool attention = edge && TrayUI_Unhide_Native &&
+                           TrayUI__ShouldAutoHideTray_Original &&
+                           CTaskBtnGroup_IsFlashing_Original &&
+                           CTaskBtnGroup_NotifyFlashingChange_Original;
+    const bool initialize =
+        (primary || secondary || edge) &&
+        (!g_uiInitialized || primary != g_ready.primaryMotion ||
+         secondary != g_ready.secondaryMotion || edge != g_ready.edge ||
+         panel != g_ready.panel);
+    g_ready.primaryMotion = primary;
+    g_ready.secondaryMotion = secondary;
+    g_ready.edge = edge;
+    g_ready.panel = panel;
+    g_ready.attention = attention;
+    g_ready.delays = SetTimer_Original != nullptr;
+    if (initialize && !g_unloading) {
+        g_uiInitialized = InitializeTaskbars();
+    }
+    Trace(
+        L"motion primary=%d secondary=%d edge=%d panel=%d attention=%d delays=%d ui=%d",
+        primary, secondary, edge, panel, attention, g_ready.delays.load(),
+        g_uiInitialized);
+}
+
+bool NeedsRetry() {
+    const bool abiUnknown =
+        g_symbols.frameHeight &&
+        !TaskbarElementOffset(static_cast<const BYTE*>(g_symbols.frameHeight));
+    const bool needMotion =
+        !abiUnknown && (!g_ready.primaryMotion || !g_ready.secondaryMotion);
+    return needMotion || !g_ready.edge ||
+           (g_panelSessionClosedMessage.load() && !g_ready.panel) ||
+           (g_settings.attentionRevealMs && !g_ready.attention) ||
+           !g_ready.delays || (g_ready.edge && !g_uiInitialized);
+}
+
+// Symbol retry after transient download, registration or apply failures.
 
 constexpr DWORD kSymbolRetryDelaysMs[] = {10000, 30000, 60000};
 constexpr DWORD kSymbolRetryIntervalMs = 120000;
 // About two hours of retries in total.
 constexpr int kSymbolRetryMaxAttempts = 62;
 
-std::atomic<bool> g_symbolsHooked{false};
 HANDLE g_symbolRetryStop = nullptr;
 HANDLE g_symbolRetryThread = nullptr;
 
@@ -2951,25 +3426,18 @@ DWORD WINAPI SymbolRetryThread(LPVOID) {
             return 0;
         }
 
-        const SymbolHookResult result = HookTaskbarSymbols();
-        if (result == SymbolHookResult::Unavailable) {
-            Trace(L"symbol retry %d: still unavailable", attempt);
-            continue;
-        }
-        if (result == SymbolHookResult::Failed) {
-            Trace(L"symbol retry %d: hooks failed, staying inactive", attempt);
-            return 0;
-        }
-
-        // Hooks registered while the mod unloads are discarded with it.
+        HookTaskbarSymbols();
         if (WaitForSingleObject(g_symbolRetryStop, 0) != WAIT_TIMEOUT) {
             return 0;
         }
-        Wh_ApplyHookOperations();
-        g_symbolsHooked.store(true, std::memory_order_release);
-        Trace(L"symbol retry %d: hooked", attempt);
-        ForEachTaskbarOnUiThread(ApplyInitialStateOnUiThread);
-        return 0;
+        if (g_operationsPending && !Wh_ApplyHookOperations()) {
+            Wh_Log(L"could not apply pending hooks, retrying");
+            continue;
+        }
+        PublishCapabilities();
+        if (!NeedsRetry()) {
+            return 0;
+        }
     }
     Trace(L"symbol retry: giving up");
     return 0;
@@ -3008,19 +3476,41 @@ void StopSymbolRetry() {
 BOOL Wh_ModInit() {
     LoadSettings();
     g_unloading.store(false, std::memory_order_release);
-    g_edgePollCallbacks = 0;
-    g_edgePollMetricsStart = 0;
-    g_pendingPanelResume = {};
-    g_primaryWndProcThis = nullptr;
-    g_failedTrayUiLookupThis = nullptr;
-    g_lastPrimaryHideThis = nullptr;
-    g_lastPrimaryHideTrayUi = nullptr;
-    g_lastPrimaryHideEpoch = 0;
-    g_primaryTrayUiRevision = 0;
-    g_lastCompletedPanelEpoch = 0;
-    g_trayUi.store(nullptr, std::memory_order_release);
-    g_primaryTaskbar.store(nullptr, std::memory_order_release);
-    g_primaryTrayUiThreadId.store(0, std::memory_order_release);
+    // Windhawk may reuse the mapped DLL across reloads; clear hook state.
+    g_registered = {};
+    g_symbols = {};
+    g_operationsPending = false;
+    g_uiInitialized = false;
+    g_ready.primaryMotion = false;
+    g_ready.secondaryMotion = false;
+    g_ready.edge = false;
+    g_ready.panel = false;
+    g_ready.attention = false;
+    g_ready.delays = false;
+    g_taskbarCode.clear();
+    g_taskbarImageBegin = 0;
+    g_taskbarImageEnd = 0;
+    CTaskBand_ITaskListWndSite_vftable = nullptr;
+    CSecondaryTaskBand_ITaskListWndSite_vftable = nullptr;
+    CTaskBand_GetTaskbarHost_Original = nullptr;
+    CSecondaryTaskBand_GetTaskbarHost_Original = nullptr;
+    TaskbarHost_FrameHeight_Original = nullptr;
+    std__Ref_count_base__Decref_Original = nullptr;
+    TrayUI_SlideWindow_Original = nullptr;
+    TrayUI__Hide_Original = nullptr;
+    TrayUI_Unhide_Original = nullptr;
+    TrayUI_Unhide_Native = nullptr;
+    TrayUI_WndProc_Original = nullptr;
+    TrayUI__ShouldAutoHideTray_Original = nullptr;
+    CTaskBtnGroup_IsFlashing_Original = nullptr;
+    CTaskBtnGroup_NotifyFlashingChange_Original = nullptr;
+    SetTimer_Original = nullptr;
+    g_nextId.store(GetTickCount64());
+    g_cleanupMessage =
+        RegisterWindowMessageW(L"Windhawk.MotionCleanup." WH_MOD_ID);
+    if (!g_cleanupMessage) {
+        return FALSE;
+    }
     const UINT sessionClosedMessage =
         RegisterWindowMessageW(kPanelSessionClosedMessageName);
     g_panelSessionClosedMessage.store(sessionClosedMessage,
@@ -3032,44 +3522,31 @@ BOOL Wh_ModInit() {
               GetLastError());
     }
 
-    g_symbolsHooked.store(false, std::memory_order_release);
-    const SymbolHookResult symbols = HookTaskbarSymbols();
-    if (symbols == SymbolHookResult::Failed) {
-        Trace(L"symbol hooks failed");
-        return FALSE;
-    }
-    if (symbols == SymbolHookResult::Unavailable) {
-        if (!StartSymbolRetry()) {
-            return FALSE;
-        }
-        Trace(L"symbols unavailable, retrying in the background");
-    } else {
-        g_symbolsHooked.store(true, std::memory_order_release);
-    }
-
-    WindhawkUtils::SetFunctionHook(SetTimer, SetTimer_Hook, &SetTimer_Original);
-
+    HookTaskbarSymbols();
     return TRUE;
 }
 
 void Wh_ModAfterInit() {
-    if (g_symbolsHooked.load(std::memory_order_acquire)) {
-        ForEachTaskbarOnUiThread(ApplyInitialStateOnUiThread);
+    PublishCapabilities();
+    if (NeedsRetry() && !StartSymbolRetry()) {
+        Wh_Log(L"could not start symbol retry, keeping available capabilities");
     }
 }
 
 void Wh_ModBeforeUninit() {
     g_unloading.store(true, std::memory_order_release);
     StopSymbolRetry();
-
-    if (g_symbolsHooked.load(std::memory_order_acquire)) {
-        ForEachTaskbarOnUiThread(CleanupTaskbarOnUiThread);
+    CleanupTrackedWindows();
+    constexpr DWORD kDrainIntervalMs = 1;
+    while (g_uiCallbacks.load()) {
+        Sleep(kDrainIntervalMs);
     }
-
-    Trace(L"cleanup complete");
 }
 
 void Wh_ModUninit() {
+    if (g_taskbarModule) {
+        FreeLibrary(std::exchange(g_taskbarModule, nullptr));
+    }
     Trace(L"uninit");
 }
 
