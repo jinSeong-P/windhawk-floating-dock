@@ -105,17 +105,30 @@ def check_presets():
         "TaskbarButtonWidthSmall": 32,
     })
 
-    # Regression guard: Wh_SetFunctionHook / WindhawkUtils::SetFunctionHook
-    # stores the pOriginalFunction pointer and writes to it later during
-    # Wh_ApplyHookOperations(). Never pass a local stack variable address!
     for mod in (ROOT / "mods").glob("*.wh.cpp"):
         text = mod.read_text(encoding="utf-8")
+        # A weak reference can expire. Check the result before use.
+        if re.search(r"\.get\(\)\s*\.", text):
+            raise ValueError(
+                f"{mod.name}: weak_ref::get() must not be dereferenced inline"
+            )
+        # Regression guard: Wh_SetFunctionHook / WindhawkUtils::SetFunctionHook
+        # stores the pOriginalFunction pointer and writes to it later during
+        # Wh_ApplyHookOperations(). Never pass a local stack variable address!
         if re.search(r"SetFunctionHook\([^;]*&\s*trampoline\b", text):
             raise ValueError(
                 f"{mod.name}: SetFunctionHook must write to a persistent global, never a local trampoline"
             )
 
-    print("PASS: 4 presets, including Helpers radii, marker, click-through and hook safety", flush=True)
+    # A null check alone cannot keep a weak transform alive between layout passes.
+    shift = re.search(r"^struct PartShift \{(.*?)^\};", source, re.MULTILINE | re.DOTALL)
+    if not shift or not re.search(
+        r"^\s*CompositeTransform\s+transform\s*\{\s*nullptr\s*\};", shift[1], re.MULTILINE
+    ):
+        raise ValueError("PartShift must retain a strong CompositeTransform initialized to null")
+
+    print("PASS: 4 presets, including Helpers radii, marker, click-through, "
+          "hook and weak_ref safety", flush=True)
 
 
 if __name__ == "__main__":

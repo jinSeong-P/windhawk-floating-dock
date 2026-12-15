@@ -9,7 +9,7 @@ also protects OLED displays from burn-in.
 
 ![The floating dock sliding up from the bottom edge, popping slightly as it lands, then sliding back down until nothing is left on screen](docs/reveal.gif)
 
-Source versions · **Helpers 1.0.12** · **Motion 1.0.11** · Windows 11 · [Changelog](CHANGELOG.md) ·
+Source versions · **Helpers 1.0.13** · **Motion 1.0.11** · Windows 11 · [Changelog](CHANGELOG.md) ·
 [GPL-3.0](LICENSE)
 
 ## Contents

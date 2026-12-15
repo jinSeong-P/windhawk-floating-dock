@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.13 / Motion 1.0.11 (2026-12-15)
+
+- **25H2 separate-tray crash (build 26200.9974):** Fix a null
+  `CompositeTransform` crash in `PartShift::Apply` by retaining a strong
+  reference and checking it before writing `TranslateX`. Add regression
+  guards for transform lifetime, ownership, restoration and inline
+  `weak_ref::get()` dereferences.
+
 ## 1.0.12 / Motion 1.0.11 (2026-12-14)
 
 - **Smoother reveal:** Motion uses `cubic-bezier(0.22,1,0.36,1)` to ease the
