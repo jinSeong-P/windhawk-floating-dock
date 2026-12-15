@@ -2,7 +2,7 @@
 // @id              floating-dock-helpers
 // @name            Floating Dock Helpers
 // @description     macOS-style layout for a floating Windows 11 taskbar (tray next to the centered dock), hot corners for Start and Show desktop, Quick Settings that follows the tray
-// @version         1.0.12
+// @version         1.0.13
 // @author          jinSeong-P
 // @github          https://github.com/jinSeong-P
 // @homepage        https://github.com/jinSeong-P/windhawk-floating-dock
@@ -464,6 +464,28 @@ namespace DockPolicy {
 
 constexpr bool ShouldDeferClip(bool hidden, bool revealAnimating) {
     return hidden || revealAnimating;
+}
+
+constexpr bool OwnsPartShift(bool sameElement,
+                             bool hasTransform,
+                             bool sameTransform,
+                             double currentX,
+                             double writtenX) {
+    return sameElement && hasTransform && sameTransform && currentX == writtenX;
+}
+
+constexpr bool ShouldRestorePreviousTransform(bool replaced,
+                                              double scaleX,
+                                              double scaleY,
+                                              double translateY,
+                                              double rotation,
+                                              double skewX,
+                                              double skewY,
+                                              double centerX,
+                                              double centerY) {
+    return replaced && scaleX == 1 && scaleY == 1 && translateY == 0 &&
+           rotation == 0 && skewX == 0 && skewY == 0 && centerX == 0 &&
+           centerY == 0;
 }
 
 int AnchorCenteredLeft(
@@ -1483,33 +1505,37 @@ FrameworkElement GetTaskbarRoot(HWND taskbar) {
 
 // The Taskbar Auto-Hide Motion mod pops the tray through the same transform
 // (ScaleX/ScaleY), so it is shared: each mod only touches its own properties
-// and leaves the transform attached when it unloads.
+// and keeps the replacement attached while the other mod is using it.
 struct PartShift {
     winrt::weak_ref<FrameworkElement> element;
-    winrt::weak_ref<CompositeTransform> transform;
+    CompositeTransform transform{nullptr};
     Media::Transform previous{nullptr};
     double originalX = 0;
     double writtenX = 0;
     bool replaced = false;
 
     bool Owns(FrameworkElement const& part) const {
-        auto current = transform.get();
-        return part && part == element.get() && current &&
-               part.RenderTransform() == current &&
-               current.TranslateX() == writtenX;
+        auto current = transform;
+        const bool sameElement = part && part == element.get();
+        const bool sameTransform =
+            sameElement && current && part.RenderTransform() == current;
+        return DockPolicy::OwnsPartShift(
+            sameElement, static_cast<bool>(current), sameTransform,
+            sameTransform ? current.TranslateX() : 0, writtenX);
     }
 
     void Restore() noexcept {
         try {
             auto part = element.get();
             if (Owns(part)) {
-                auto current = transform.get();
+                auto current = transform;
                 current.TranslateX(originalX);
-                if (replaced && current.ScaleX() == 1 &&
-                    current.ScaleY() == 1 && !current.TranslateY() &&
-                    !current.Rotation() && !current.SkewX() &&
-                    !current.SkewY() && !current.CenterX() &&
-                    !current.CenterY()) {
+                if (replaced &&
+                    DockPolicy::ShouldRestorePreviousTransform(
+                        replaced, current.ScaleX(), current.ScaleY(),
+                        current.TranslateY(), current.Rotation(),
+                        current.SkewX(), current.SkewY(), current.CenterX(),
+                        current.CenterY())) {
                     part.RenderTransform(previous);
                 }
             }
@@ -1531,10 +1557,13 @@ struct PartShift {
                 replaced = true;
             }
             element = winrt::make_weak(part);
-            transform = winrt::make_weak(current);
+            transform = current;
             originalX = current.TranslateX();
         }
-        transform.get().TranslateX(x);
+        if (!transform) {
+            return;
+        }
+        transform.TranslateX(x);
         writtenX = x;
     }
 };

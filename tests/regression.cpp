@@ -68,6 +68,61 @@ void TestRegionOwnership() {
           "do not schedule a restore over an external region");
 }
 
+void TestPartShiftPolicy() {
+    using namespace DockPolicy;
+
+    Check(OwnsPartShift(true, true, true, 12.5, 12.5),
+          "same element, transform, and TranslateX remain owned");
+    Check(!OwnsPartShift(false, true, true, 12.5, 12.5),
+          "different element ends ownership");
+    Check(!OwnsPartShift(true, false, true, 12.5, 12.5),
+          "missing transform ends ownership");
+    Check(!OwnsPartShift(true, true, false, 12.5, 12.5),
+          "replaced transform ends ownership");
+    Check(!OwnsPartShift(true, true, true, 12.5, 15.0),
+          "external TranslateX change ends ownership");
+    Check(!OwnsPartShift(
+              true, true, true,
+              std::nextafter(12.5, std::numeric_limits<double>::infinity()),
+              12.5),
+          "ownership uses exact TranslateX equality");
+
+    Check(ShouldRestorePreviousTransform(true, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                                         0.0, 0.0),
+          "restore the previous transform when the replacement is at identity");
+    Check(!ShouldRestorePreviousTransform(false, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                                          0.0, 0.0),
+          "keep a preexisting CompositeTransform attached");
+
+    Check(!ShouldRestorePreviousTransform(true, 1.1, 1.0, 0.0, 0.0, 0.0, 0.0,
+                                          0.0, 0.0),
+          "keep the replacement while Motion ScaleX is active");
+    Check(!ShouldRestorePreviousTransform(true, std::nextafter(1.0, 2.0), 1.0,
+                                          0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+          "identity checks use exact scale equality");
+    Check(!ShouldRestorePreviousTransform(true, 1.0, 0.9, 0.0, 0.0, 0.0, 0.0,
+                                          0.0, 0.0),
+          "keep the replacement while Motion ScaleY is active");
+    Check(!ShouldRestorePreviousTransform(true, 1.0, 1.0, 0.1, 0.0, 0.0, 0.0,
+                                          0.0, 0.0),
+          "keep the replacement while TranslateY is active");
+    Check(!ShouldRestorePreviousTransform(true, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0,
+                                          0.0, 0.0),
+          "keep the replacement while Rotation is active");
+    Check(!ShouldRestorePreviousTransform(true, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0,
+                                          0.0, 0.0),
+          "keep the replacement while SkewX is active");
+    Check(!ShouldRestorePreviousTransform(true, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+                                          0.0, 0.0),
+          "keep the replacement while SkewY is active");
+    Check(!ShouldRestorePreviousTransform(true, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                                          1.0, 0.0),
+          "keep the replacement while CenterX is active");
+    Check(!ShouldRestorePreviousTransform(true, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                                          0.0, 1.0),
+          "keep the replacement while CenterY is active");
+}
+
 // 26300.10251, 2560 x 72 bridge, scale 1.0. The tray's decorative border
 // extends above the viewport and slightly across the dock's outer edge.
 void TestIntegratedLayout() {
@@ -269,6 +324,7 @@ void TestMotion() {
 
 int main() {
     TestRegionOwnership();
+    TestPartShiftPolicy();
     TestIntegratedLayout();
     TestAnchorCenteredLeft();
     TestRevealClipDeferral();
