@@ -1,3 +1,4 @@
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -286,6 +287,76 @@ void TestBalancedPopAmplitude() {
     }
 }
 
+void TestRegionCache() {
+    using namespace DockPolicy;
+    const RegionKey key{42, 43, 1, 2, {-1920, 1008}, {-1920, 1008, 0, 1080},
+                        1.75, {300, 4, 900, 60}, {908, 4, 1100, 60}, 18, 28,
+                        {171, 2, 343, 32}, {519, 2, 110, 32}};
+    Check(CanReuseRegion(key, key, Ownership::Ours), "unchanged owned region");
+    Check(!CanReuseRegion({}, key, Ownership::Ours), "no cache after restore");
+    for (auto owner : {Ownership::External, Ownership::Unknown, Ownership::Original}) {
+        Check(!CanReuseRegion(key, key, owner), "cache cannot prove ownership");
+    }
+    auto miss = [&](auto change, const char* reason) {
+        auto next = key;
+        change(next);
+        Check(!CanReuseRegion(key, next, Ownership::Ours), reason);
+    };
+    miss([](auto& k) { ++k.window; }, "replacement HWND");
+    miss([](auto& k) { ++k.bridge; }, "replacement bridge");
+    miss([](auto& k) { ++k.ownerGeneration; }, "new owner");
+    miss([](auto& k) { ++k.partsGeneration; }, "new XAML parts");
+    miss([](auto& k) { ++k.origin[0]; }, "bridge origin changed");
+    miss([](auto& k) { ++k.windowRect[3]; }, "taskbar moved");
+    miss([](auto& k) { k.scale = 1; }, "DPI changed");
+    miss([](auto& k) { ++k.dock[2]; }, "dock changed inside same union box");
+    miss([](auto& k) { ++k.tray[0]; }, "tray changed inside same union box");
+    miss([](auto& k) { ++k.dockRadius; }, "dock radius changed");
+    miss([](auto& k) { ++k.trayRadius; }, "tray radius changed");
+    miss([](auto& k) { k.dockDip[0] += 0.1f; }, "subpixel dock movement");
+    miss([](auto& k) { k.trayDip[2] += 0.1f; }, "subpixel tray resize");
+}
+
+void TestPanelValidation() {
+    using namespace DockPolicy;
+    for (auto kind : {PanelKind::Start, PanelKind::Search, PanelKind::Quick,
+                      PanelKind::Overflow}) {
+        Check(CanValidatePanel(kind, true, false, false, 1, 399),
+              "single stable panel can validate its HWND");
+    }
+    for (auto kind : {PanelKind::None, PanelKind::Notifications, PanelKind::Menu,
+                      PanelKind::TaskView}) {
+        Check(!CanValidatePanel(kind, true, false, false, 1, 100),
+              "ambiguous or unsupported host needs discovery");
+    }
+    constexpr auto quick = PanelKind::Quick;
+    Check(!CanValidatePanel(quick, false, false, false, 1, 100), "hold lost");
+    Check(!CanValidatePanel(quick, true, true, false, 1, 100), "transition");
+    Check(!CanValidatePanel(quick, true, false, true, 1, 100), "coalescing");
+    Check(!CanValidatePanel(quick, true, false, false, 0, 100), "empty registry");
+    Check(!CanValidatePanel(quick, true, false, false, 2, 100), "multiple panels");
+    Check(!CanValidatePanel(quick, true, false, false, 1, 400), "rescan deadline");
+    Check(!CanValidatePanel(quick, true, false, false, 1, 5000), "delayed timer");
+}
+
+void TestEdgeCover() {
+    using namespace MotionPolicy;
+    Check(ClassifyCover(true, true, true, true, true, true) == EdgeCover::Shell,
+          "native strip has priority");
+    Check(ClassifyCover(false, true, false, true, true, false) == EdgeCover::Maximized,
+          "zoomed work area is revealable");
+    Check(ClassifyCover(false, false, true, true, true, false) == EdgeCover::Desktop,
+          "desktop covers screen");
+    Check(ClassifyCover(false, false, false, false, true, false) == EdgeCover::Unknown,
+          "failed rectangle read cannot suppress reveal");
+    Check(ClassifyCover(false, false, false, true, true, true) == EdgeCover::Fullscreen,
+          "full cover precedes snap diagnostics");
+    Check(ClassifyCover(false, false, false, true, false, true) == EdgeCover::Snapped,
+          "snapped window");
+    Check(ClassifyCover(false, false, false, true, false, false) == EdgeCover::Window,
+          "ordinary window");
+}
+
 void TestMotion() {
     using namespace MotionPolicy;
     Check(!ContentVisible(false, true, false), "normal hidden opacity");
@@ -324,6 +395,9 @@ void TestMotion() {
 
 int main() {
     TestRegionOwnership();
+    TestRegionCache();
+    TestPanelValidation();
+    TestEdgeCover();
     TestPartShiftPolicy();
     TestIntegratedLayout();
     TestAnchorCenteredLeft();
@@ -332,6 +406,6 @@ int main() {
     TestBalancedPopAmplitude();
     TestMotion();
     std::printf(
-        "PASS: %d checks across region, 26H2 layout, flyout and motion\n",
+        "PASS: %d checks across region, layout, panels, flyout and motion\n",
         g_checks);
 }

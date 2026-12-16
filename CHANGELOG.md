@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.0.14 / Motion 1.0.12 (2026-12-16)
+
+- **Low-power Phase 1 optimizations:**
+  - Helpers skips redundant GDI region creation and combination in
+    `UpdateIntegratedWindowRegion` when the 26H2 geometry, DPI, generation, and
+    owned region match the cached key.
+  - Helpers validates steady single-window panel holds (Start, Search, Quick
+    Settings, Overflow) by tracked HWND/PID/TID/visibility/cloaking on the
+    100 ms safety timer before falling back to full panel discovery, with
+    periodic 400 ms reconciliation preserved.
+  - Motion consolidates redundant per-tick `GetWindowRect`/`MonitorFromWindow`/
+    `GetMonitorInfoW` queries into `ReadTaskbarGeometry` and distinguishes
+    fullscreen, maximized, snapped, desktop, and shell covers in
+    `ClassifyCover` while keeping the 40 ms/500 ms edge intervals intact across
+    25H2 and 26H2.
+- **C++ memory & lifetime safety hardening:**
+  - Re-validate generation, UI thread, `TrayUI` change epoch, and teardown state
+    after reentrant `WindowFromPoint`/`WM_NULL`/hit-test calls in Motion.
+  - Harden `PartShift::Restore`, `SetWindowRgn` handle ownership,
+    `FindTaskListWndSite` 21-slot boundary reads, integer overflow guards, and
+    module pinning (`GET_MODULE_HANDLE_EX_FLAG_PIN`) on exceptional teardown
+    unregistration failure.
+  - Expand static safety guards in `tests/check_presets.py` and portable policy
+    tests in `tests/regression.cpp` (175 checks total).
+- **Baseline harness & backlog:** Added read-only `scripts/measure-baseline.ps1`
+  and `docs/BACKLOG.md` (Phase 2 measured power work and Phase 3 standalone Rust
+  dock backlog).
+
 ## 1.0.13 / Motion 1.0.11 (2026-12-15)
 
 - **25H2 separate-tray crash (build 26200.9974):** Fix a null

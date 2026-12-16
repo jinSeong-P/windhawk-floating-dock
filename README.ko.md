@@ -9,7 +9,7 @@ OLED 화면의 번인 걱정도 덜 수 있습니다.
 
 ![떠 있는 독이 화면 아래 끝에서 올라와 살짝 튀어 오르며 자리를 잡은 뒤, 다시 내려가 화면에 아무것도 남지 않는 모습](docs/reveal.gif)
 
-소스 버전 · **Helpers 1.0.13** · **Motion 1.0.11** · Windows 11 · [변경 기록](CHANGELOG.md) ·
+소스 버전 · **Helpers 1.0.14** · **Motion 1.0.12** · Windows 11 · [변경 기록](CHANGELOG.md) ·
 [GPL-3.0](LICENSE)
 
 ## 목차

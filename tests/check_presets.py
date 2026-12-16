@@ -41,6 +41,66 @@ def style(settings, index, target, *values):
         settings[f"{prefix}.styles[{number}]"] = value
 
 
+def function_body(source, signature):
+    # These functions have the closing brace at column zero.
+    start = source.index(signature)
+    return source[start:source.index("\n}", start)]
+
+
+def require_order(body, *operations):
+    position = 0
+    for operation in operations:
+        found = body.find(operation, position)
+        if found < 0:
+            raise ValueError(f"{body.splitlines()[0]} missing or misordered {operation}")
+        position = found + len(operation)
+
+
+def check_safety(helpers, motion):
+    for source in (helpers, motion):
+        search = function_body(source, "void* FindTaskListWndSite(")
+        require_order(search, "ReadProcessMemory(", "index < slots.size()", "slots[index]")
+        shutdown = function_body(source, "void Wh_ModBeforeUninit()")
+        require_order(shutdown, "g_unloading.store(true", "StopSymbolRetry()", "g_uiCallbacks.load()")
+        require_order(function_body(source, "void Wh_ModUninit()"),
+                      "g_detachFailed", "GET_MODULE_HANDLE_EX_FLAG_PIN", "FreeLibrary(")
+
+    shift = function_body(helpers, "struct PartShift {")
+    if not re.search(r"winrt::weak_ref<FrameworkElement>\s+element\s*;", shift):
+        raise ValueError("PartShift must not keep a detached XAML element alive")
+    require_order(shift, "std::exchange(*this", "saved.element.get()", "saved.Owns(part)",
+                  "current.TranslateX(saved.originalX)")
+    owner = function_body(helpers, "DockPolicy::Ownership RegionOwner() {")
+    require_order(owner, "ReadWindowRegion(", "IdentifyOwner(", "EqualRgn", "appliedKey.reset()")
+    update = function_body(helpers, "void UpdateIntegratedWindowRegion() {")
+    require_order(update, "DeferTaskbarClip(", "HasIntegratedPresetMarker(", "AcceptSample(",
+                  "CaptureTaskbarWindowRegion(", "RegionOwner()", "CanReuseRegion(",
+                  "AddRoundedRegion(", "CopyRegion(", "SetWindowRgn(", "if (!success)",
+                  "DeleteObject(region)", "DeleteObject(applied)", "if (stale())",
+                  "state.appliedKey = key")
+    restore = function_body(helpers, "void RestoreIntegratedWindowRegion() {")
+    require_order(restore, "appliedKey.reset()", "RegionOwner()", "SetWindowRgn(")
+
+    panel = function_body(helpers, "bool ValidateHeldPanel() {")
+    require_order(panel, "CanValidatePanel(", "g_panelRegistry.front()", "kPanelReady",
+                  "kPanelEpoch", "kPanelHold", "GetWindowThreadProcessId(", "PanelVisible(",
+                  "GetClassNameW(")
+    if helpers.count("ReconcilePanels(true)") != 1:
+        raise ValueError("Only the panel safety timer may skip full discovery")
+    require_order(function_body(helpers, "void CALLBACK PanelTimerProc("), "ReconcilePanels(true)")
+
+    edge = function_body(motion, "void EdgePollTimerProc() {")
+    require_order(edge, "ReadTaskbarGeometry(", "Generation(taskbar)", "WindowFromPoint(",
+                  "generation == Generation(taskbar)", "g_primary.revision == revision",
+                  "SendMessageW(", "!stillCurrent()", "IsTaskbarHiddenOnScreen(",
+                  "g_primary.unhideThis", "TrayUI_Unhide_Original(")
+    resume = function_body(motion, "LRESULT CompletePanelResume(")
+    require_order(resume, "WindowFromPoint(", "g_unloading", "Generation(taskbar) != generation",
+                  "pending.trayUiRevision", "IsCurrentUnheldPanelEpoch(", "TrayUI__Hide_Original(")
+    if "void*" in function_body(motion, "struct SyncHideState {"):
+        raise ValueError("Do not retain a nested native receiver across the hide message pump")
+
+
 def check_presets():
     source = HELPERS.read_text(encoding="utf-8")
     if not re.search(r"^- groupedDock: true$", source, re.MULTILINE):
@@ -127,8 +187,9 @@ def check_presets():
     ):
         raise ValueError("PartShift must retain a strong CompositeTransform initialized to null")
 
-    print("PASS: 4 presets, including Helpers radii, marker, click-through, "
-          "hook and weak_ref safety", flush=True)
+    motion = (ROOT / "mods" / "taskbar-autohide-motion.wh.cpp").read_text(encoding="utf-8")
+    check_safety(source, motion)
+    print("PASS: 4 presets, hook, WinRT, region, panel, TrayUI and teardown guards", flush=True)
 
 
 if __name__ == "__main__":

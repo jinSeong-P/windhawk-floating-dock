@@ -2,7 +2,7 @@
 // @id              taskbar-autohide-motion
 // @name            Taskbar Auto-Hide Motion
 // @description     Smooth slide and pop for the auto-hidden Windows 11 taskbar, invisible while hidden (OLED friendly), revealed along the whole bottom edge
-// @version         1.0.11
+// @version         1.0.12
 // @author          jinSeong-P
 // @github          https://github.com/jinSeong-P
 // @homepage        https://github.com/jinSeong-P/windhawk-floating-dock
@@ -213,6 +213,28 @@ constexpr bool ContentVisible(bool visible, bool fadeHidden, bool unloading) {
     return visible || !fadeHidden || unloading;
 }
 
+enum class EdgeCover { Shell, Maximized, Desktop, Unknown, Fullscreen, Snapped, Window };
+
+constexpr EdgeCover ClassifyCover(bool shell, bool maximized, bool desktop,
+                                  bool measured, bool covers, bool snapped) {
+    if (shell) {
+        return EdgeCover::Shell;
+    }
+    if (maximized) {
+        return EdgeCover::Maximized;
+    }
+    if (desktop) {
+        return EdgeCover::Desktop;
+    }
+    if (!measured) {
+        return EdgeCover::Unknown;
+    }
+    if (covers) {
+        return EdgeCover::Fullscreen;
+    }
+    return snapped ? EdgeCover::Snapped : EdgeCover::Window;
+}
+
 constexpr bool RequestEdge(bool onEdge,
                            bool shellArea,
                            bool fullScreen,
@@ -261,7 +283,8 @@ struct GroupMatch {
 namespace {
 
 namespace ShellAbi {
-constexpr int kTaskBandSearchSlots = 20;
+// The original shell ABI search included indices 0 through 20.
+constexpr size_t kTaskBandSearchSlots = 21;
 constexpr size_t kMaxVtableSlots = 1024;
 constexpr int kFirstInterfaceOffset = -0x20;
 constexpr int kLastInterfaceOffset = 0x40;
@@ -335,6 +358,10 @@ struct Settings {
 
 Settings g_settings;
 std::atomic<bool> g_unloading{false};
+// A registered callback can be invoked again even after the active calls
+// drain. If detachment actually failed, keep its code mapped until exit
+// and refuse to reuse this instance with stale UI state.
+std::atomic<bool> g_detachFailed{false};
 
 struct Capabilities {
     std::atomic<bool> primaryMotion{false};
@@ -398,7 +425,9 @@ bool TrackWindow(HWND window) {
             return true;
         }
     }
-    RemoveWindowSubclass(window, MotionSubclass, generation);
+    if (!RemoveWindowSubclass(window, MotionSubclass, generation)) {
+        g_detachFailed = true;
+    }
     return false;
 }
 
@@ -480,33 +509,44 @@ HWND GetTaskbarDispatchWindow(HWND taskbarWnd) {
     return uiWindow ? uiWindow : taskbarWnd;
 }
 
-// A hidden auto-hide taskbar keeps only a thin strip on its monitor.
-bool IsTaskbarHiddenOnScreen(HWND hWnd) {
-    RECT windowRect{};
-    if (!GetWindowRect(hWnd, &windowRect)) {
-        return false;
-    }
+// Keep both rectangles from the same observation. Only a reveal attempt
+// that crosses window dispatch needs another observation.
+struct TaskbarGeometry {
+    RECT window;
+    RECT monitor;
+};
 
-    MONITORINFO monitorInfo{};
-    monitorInfo.cbSize = sizeof(monitorInfo);
-    if (!GetMonitorInfoW(MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST),
-                         &monitorInfo)) {
-        return false;
+std::optional<TaskbarGeometry> ReadTaskbarGeometry(HWND window) {
+    RECT rect{};
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetWindowRect(window, &rect) ||
+        !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+                         &info)) {
+        return std::nullopt;
     }
+    return TaskbarGeometry{rect, info.rcMonitor};
+}
 
+bool IsTaskbarHidden(TaskbarGeometry const& sample) {
     RECT visible{};
-    if (!IntersectRect(&visible, &windowRect, &monitorInfo.rcMonitor)) {
+    if (!IntersectRect(&visible, &sample.window, &sample.monitor)) {
         return true;
     }
 
-    const LONGLONG windowArea =
-        static_cast<LONGLONG>(windowRect.right - windowRect.left) *
-        (windowRect.bottom - windowRect.top);
-    const LONGLONG visibleArea =
-        static_cast<LONGLONG>(visible.right - visible.left) *
-        (visible.bottom - visible.top);
+    // Widen before subtracting. Compare against a quarter without multiplying
+    // the potentially large visible area by four.
+    auto area = [](RECT const& r) -> ULONGLONG {
+        return (static_cast<LONGLONG>(r.right) - r.left) *
+               static_cast<ULONGLONG>(static_cast<LONGLONG>(r.bottom) - r.top);
+    };
+    const auto total = area(sample.window);
+    return total && area(visible) <= (total - 1) / 4;
+}
 
-    return windowArea > 0 && visibleArea * 4 < windowArea;
+bool IsTaskbarHiddenOnScreen(HWND window) {
+    const auto sample = ReadTaskbarGeometry(window);
+    return sample && IsTaskbarHidden(*sample);
 }
 
 // -----------------------------------------------------------------------------
@@ -580,14 +620,23 @@ XamlRoot XamlRootFromTaskbarHostSharedPtr(void* taskbarHostSharedPtr[2]) {
 }
 
 void* FindTaskListWndSite(void* taskBand, void* vftable) {
-    void* site = taskBand;
-    for (int i = 0; *reinterpret_cast<void**>(site) != vftable; i++) {
-        if (i == kTaskBandSearchSlots) {
+    // Private shell layouts vary. Probe a bounded copy so a changed layout
+    // or an inaccessible page cannot fault Explorer during the search.
+    std::array<void*, kTaskBandSearchSlots> slots{};
+    const bool copied = ReadProcessMemory(GetCurrentProcess(), taskBand,
+                                          slots.data(), sizeof(slots), nullptr);
+    for (size_t index = 0; index < slots.size(); ++index) {
+        auto site = static_cast<void**>(taskBand) + index;
+        // A valid early slot can precede an inaccessible page boundary.
+        if (!copied && !ReadProcessMemory(GetCurrentProcess(), site, &slots[index],
+                                          sizeof(void*), nullptr)) {
             return nullptr;
         }
-        site = reinterpret_cast<void**>(site) + 1;
+        if (slots[index] == vftable) {
+            return site;
+        }
     }
-    return site;
+    return nullptr;
 }
 
 XamlRoot GetPrimaryTaskbarXamlRoot(HWND taskbarWnd) {
@@ -599,7 +648,9 @@ XamlRoot GetPrimaryTaskbarXamlRoot(HWND taskbarWnd) {
 
     HWND taskSwitchWnd =
         reinterpret_cast<HWND>(GetPropW(taskbarWnd, L"TaskbandHWND"));
-    if (!taskSwitchWnd) {
+    DWORD process = 0;
+    if (!taskSwitchWnd || !GetWindowThreadProcessId(taskSwitchWnd, &process) ||
+        process != GetCurrentProcessId()) {
         g_targetFailure = L"no TaskbandHWND";
         return nullptr;
     }
@@ -636,7 +687,9 @@ XamlRoot GetSecondaryTaskbarXamlRoot(HWND taskbarWnd) {
 
     HWND taskSwitchWnd =
         FindWindowExW(taskbarWnd, nullptr, L"WorkerW", nullptr);
-    if (!taskSwitchWnd) {
+    DWORD process = 0;
+    if (!taskSwitchWnd || !GetWindowThreadProcessId(taskSwitchWnd, &process) ||
+        process != GetCurrentProcessId()) {
         g_targetFailure = L"no secondary WorkerW";
         return nullptr;
     }
@@ -1348,7 +1401,6 @@ struct SyncHideState {
     bool revealRequested = false;
     HWND hWnd = nullptr;
     UINT_PTR generation = 0;
-    void* trayUi = nullptr;
     RECT revealRect{};
     HMONITOR revealMonitor = nullptr;
 };
@@ -1594,9 +1646,9 @@ void Reveal(void* pThis,
     numerics::float3 from = RenderedTranslation(hWnd);
     if (!fromRendered) {
         from = numerics::float3{
-            static_cast<float>((currentRect.left - rect->left) /
+            static_cast<float>((double(currentRect.left) - rect->left) /
                                target.rasterizationScale),
-            static_cast<float>((currentRect.top - rect->top) /
+            static_cast<float>((double(currentRect.top) - rect->top) /
                                target.rasterizationScale),
             0.0f,
         };
@@ -1735,9 +1787,9 @@ void Hide(void* pThis,
     }
 
     const numerics::float3 hiddenOffset{
-        static_cast<float>((rect->left - currentRect.left) /
+        static_cast<float>((double(rect->left) - currentRect.left) /
                            target.rasterizationScale),
-        static_cast<float>((rect->top - currentRect.top) /
+        static_cast<float>((double(rect->top) - currentRect.top) /
                            target.rasterizationScale),
         0.0f,
     };
@@ -1797,7 +1849,7 @@ void Hide(void* pThis,
             const RECT& revealRect = deferredReveal.revealRequested
                                          ? deferredReveal.revealRect
                                          : currentRect;
-            Reveal(deferredReveal.trayUi ? deferredReveal.trayUi : pThis, hWnd,
+            Reveal(pThis, hWnd,
                    &revealRect,
                    deferredReveal.revealRequested ? deferredReveal.revealMonitor
                                                   : monitor,
@@ -1833,7 +1885,7 @@ void Hide(void* pThis,
         if (!GetWindowRect(hWnd, &revealCurrentRect)) {
             revealCurrentRect = *rect;
         }
-        Reveal(deferredReveal.trayUi ? deferredReveal.trayUi : pThis, hWnd,
+        Reveal(pThis, hWnd,
                &deferredReveal.revealRect,
                deferredReveal.revealMonitor ? deferredReveal.revealMonitor
                                             : monitor,
@@ -1907,13 +1959,6 @@ thread_local HWND g_edgeTaskbar = nullptr;
 thread_local UINT_PTR g_edgePollTimer = 0;
 // Set once the unhide was requested for the current visit to the edge.
 thread_local bool g_edgeRequested = false;
-// Geometry only: keep testing the current cursor, taskbar and fullscreen
-// window each tick. A stationary cursor never suppresses reveal checks.
-thread_local bool g_edgeGeometryValid = false;
-thread_local POINT g_edgeGeometryCursor{};
-thread_local RECT g_edgeGeometryTaskbar{};
-thread_local HMONITOR g_edgeGeometryMonitor{};
-thread_local MONITORINFO g_edgeGeometry{};
 
 // Executable sections of taskbar.dll, where every vtable entry points.
 std::vector<std::pair<uintptr_t, uintptr_t>> g_taskbarCode;
@@ -1952,7 +1997,13 @@ bool IsTaskbarCode(void* address) {
 // without a separator and a scan can run on into the next one; the scan stops
 // at the first entry that isn't taskbar.dll code.
 int VtableSlotOf(const BYTE* object, void* function) {
-    auto vtable = *reinterpret_cast<void* const* const*>(object);
+    // Offsets are speculative, including offsets before the received
+    // interface. An inaccessible neighbor is not a candidate.
+    void* const* vtable = nullptr;
+    if (!ReadProcessMemory(GetCurrentProcess(), object, &vtable, sizeof(vtable),
+                           nullptr)) {
+        return -1;
+    }
     auto vtableAddress = reinterpret_cast<uintptr_t>(vtable);
     if (vtableAddress < g_taskbarImageBegin ||
         vtableAddress >= g_taskbarImageEnd ||
@@ -1960,8 +2011,14 @@ int VtableSlotOf(const BYTE* object, void* function) {
         return -1;
     }
 
+    MEMORY_BASIC_INFORMATION page{};
+    if (!VirtualQuery(vtable, &page, sizeof(page)) || page.State != MEM_COMMIT ||
+        (page.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+        return -1;
+    }
+    const auto end = reinterpret_cast<uintptr_t>(page.BaseAddress) + page.RegionSize;
     const size_t available =
-        (g_taskbarImageEnd - vtableAddress) / sizeof(void*);
+        (std::min(end, g_taskbarImageEnd) - vtableAddress) / sizeof(void*);
     for (size_t i = 0; i < std::min(available, kMaxVtableSlots); i++) {
         if (vtable[i] == function) {
             return static_cast<int>(i);
@@ -1983,13 +2040,14 @@ void* FindTrayUiInterface(void* received,
     // The interfaces of one object sit next to each other around the one
     // received. An earlier interface's scan can run into the vtable that
     // declares Unhide, but only that vtable has it at its lowest slot.
-    auto bytes = static_cast<const BYTE*>(received);
+    const auto address = reinterpret_cast<uintptr_t>(received);
     int bestOffset = 0;
     int bestSlot = -1;
     for (int offset = kFirstInterfaceOffset; offset <= kLastInterfaceOffset;
          offset += sizeof(void*)) {
         int slot = VtableSlotOf(
-            bytes + offset, reinterpret_cast<void*>(TrayUI_Unhide_Original));
+            reinterpret_cast<const BYTE*>(address + offset),
+            reinterpret_cast<void*>(TrayUI_Unhide_Original));
         if (slot >= 0 && (bestSlot < 0 || slot < bestSlot)) {
             bestSlot = slot;
             bestOffset = offset;
@@ -2006,7 +2064,7 @@ void* FindTrayUiInterface(void* received,
     if (bestSlotOut) {
         *bestSlotOut = bestSlot;
     }
-    return const_cast<BYTE*>(bytes + bestOffset);
+    return reinterpret_cast<void*>(address + bestOffset);
 }
 
 bool IsPrimaryTaskbarWindow(HWND hWnd) {
@@ -2219,6 +2277,7 @@ LRESULT CompletePanelResume(void* wndProcThis, HWND taskbar, UINT_PTR timerId) {
     KillTimer(taskbar, timerId);
     g_pendingPanelResume = {};
 
+    const auto generation = Generation(taskbar);
     void* trayUi = g_primary.unhideThis;
     DWORD pid = 0;
     DWORD windowThread = GetWindowThreadProcessId(taskbar, &pid);
@@ -2233,7 +2292,7 @@ LRESULT CompletePanelResume(void* wndProcThis, HWND taskbar, UINT_PTR timerId) {
         IsTrayUiPointerFor(pending.hideThis, trayUi) &&
         IsTrayUiPointerFor(wndProcThis, trayUi);
     const bool currentEpoch = IsCurrentUnheldPanelEpoch(taskbar, pending.epoch);
-    if (!currentContext || !currentEpoch) {
+    if (!generation || !currentContext || !currentEpoch) {
         Trace(
             L"panel bridge: resume expired epoch=%llu context=%d epochValid=%d",
             static_cast<unsigned long long>(pending.epoch), currentContext,
@@ -2248,15 +2307,21 @@ LRESULT CompletePanelResume(void* wndProcThis, HWND taskbar, UINT_PTR timerId) {
     }
 
     POINT cursor{};
-    if (GetCursorPos(&cursor)) {
-        HWND hit = WindowFromPoint(cursor);
-        if (hit && GetAncestor(hit, GA_ROOT) == taskbar) {
-            // A fresh interaction with the visible dock supersedes the old
-            // panel-close request. Native leave handling will hide it later.
-            g_lastCompletedPanelEpoch = pending.epoch;
-            Trace(L"panel bridge: resume cancelled by dock interaction");
-            return 0;
-        }
+    HWND hit = GetCursorPos(&cursor) ? WindowFromPoint(cursor) : nullptr;
+    // Hit testing can dispatch messages, destroy the HWND, or open a new
+    // session. Never consume a saved _Hide receiver in the new context.
+    if (g_unloading || Generation(taskbar) != generation ||
+        g_primary.revision != pending.trayUiRevision ||
+        g_primary.unhideThis != pending.trayUi ||
+        g_primary.wndProcThis != wndProcThis ||
+        !IsCurrentUnheldPanelEpoch(taskbar, pending.epoch) ||
+        pending.epoch == g_lastCompletedPanelEpoch) {
+        return 0;
+    }
+    if (hit && GetAncestor(hit, GA_ROOT) == taskbar) {
+        g_lastCompletedPanelEpoch = pending.epoch;
+        Trace(L"panel bridge: resume cancelled by dock interaction");
+        return 0;
     }
 
     if (IsTaskbarHiddenOnScreen(taskbar) ||
@@ -2378,12 +2443,6 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
         }
     }
 
-    if (hWnd == g_edgeTaskbar &&
-        (message == WM_DISPLAYCHANGE || message == WM_SETTINGCHANGE ||
-         message == WM_DPICHANGED)) {
-        g_edgeGeometryValid = false;
-    }
-
     const UINT closeMessage =
         g_panelSessionClosedMessage.load(std::memory_order_acquire);
     if (g_ready.panel && closeMessage && message == closeMessage) {
@@ -2449,15 +2508,49 @@ bool IsDesktopWindow(HWND hWnd) {
            _wcsicmp(className, L"WorkerW") == 0;
 }
 
-// Games, videos and presentations: Windows keeps the taskbar hidden there.
-bool IsFullScreenWindow(HWND hWnd, RECT const& monitorRect) {
+using MotionPolicy::EdgeCover;
+
+EdgeCover EdgeCoverAt(HWND under, HWND taskbar, RECT const& monitor) {
+    const bool shell = !under || under == taskbar;
+    const bool maximized = !shell && IsZoomed(under);
+    const bool desktop = !shell && !maximized && IsDesktopWindow(under);
     RECT rect{};
-    if (!hWnd || IsZoomed(hWnd) || IsDesktopWindow(hWnd) ||
-        !GetWindowRect(hWnd, &rect)) {
-        return false;
+    const bool measured =
+        !shell && !maximized && !desktop && GetWindowRect(under, &rect);
+    const bool covers = measured && rect.left <= monitor.left &&
+                        rect.top <= monitor.top && rect.right >= monitor.right &&
+                        rect.bottom >= monitor.bottom;
+    // Snap is diagnostic only. Preserve Windows' existing zoomed-window
+    // exception and suppress only non-desktop, non-zoomed full cover.
+    bool snapped = false;
+    if (g_settings.traceToFile && measured && !covers) {
+        using IsArranged = BOOL(WINAPI*)(HWND);
+        static const auto isArranged = reinterpret_cast<IsArranged>(
+            GetProcAddress(GetModuleHandleW(L"user32.dll"), "IsWindowArranged"));
+        snapped = isArranged && isArranged(under);
     }
-    return rect.left <= monitorRect.left && rect.top <= monitorRect.top &&
-           rect.right >= monitorRect.right && rect.bottom >= monitorRect.bottom;
+    return MotionPolicy::ClassifyCover(shell, maximized, desktop, measured,
+                                       covers, snapped);
+}
+
+thread_local std::optional<EdgeCover> g_lastEdgeCover;
+
+void TraceEdgeCover(EdgeCover cover) {
+    if (!g_settings.traceToFile || g_lastEdgeCover == cover) {
+        return;
+    }
+    g_lastEdgeCover = cover;
+    const wchar_t* name = L"unknown";
+    switch (cover) {
+        case EdgeCover::Shell: name = L"shell"; break;
+        case EdgeCover::Maximized: name = L"maximized"; break;
+        case EdgeCover::Desktop: name = L"desktop"; break;
+        case EdgeCover::Fullscreen: name = L"fullscreen"; break;
+        case EdgeCover::Snapped: name = L"snapped"; break;
+        case EdgeCover::Window: name = L"window"; break;
+        case EdgeCover::Unknown: break;
+    }
+    Trace(L"edge cover=%s", name);
 }
 
 // The poll is fast only while the taskbar is hidden. Once it has been shown
@@ -2503,8 +2596,9 @@ void EdgePollTimerProc() {
         return;
     }
 
-    if (!IsTaskbarHiddenOnScreen(taskbar)) {
-        g_edgeGeometryValid = false;
+    const auto sample = ReadTaskbarGeometry(taskbar);
+    if (!sample || !IsTaskbarHidden(*sample)) {
+        g_lastEdgeCover.reset();
         g_edgeRequested = false;
         if (++g_shownTicks >= kShownTicksBeforeIdle) {
             SetEdgePollInterval(kIdlePollMs);
@@ -2514,59 +2608,56 @@ void EdgePollTimerProc() {
     g_shownTicks = 0;
     SetEdgePollInterval(kEdgePollMs);
 
+    const auto generation = Generation(taskbar);
+    const auto revision = g_primary.revision;
     if (!g_primary.wndProcThis || !g_primary.unhideThis ||
-        g_primary.window != taskbar || !Generation(taskbar)) {
+        g_primary.window != taskbar || !generation) {
         g_edgeRequested = false;
         return;
     }
 
     POINT pt{};
-    RECT taskbarRect{};
-    if (!GetCursorPos(&pt) || !GetWindowRect(taskbar, &taskbarRect)) {
+    if (!GetCursorPos(&pt)) {
         return;
     }
-    const HMONITOR monitor =
-        MonitorFromWindow(taskbar, MONITOR_DEFAULTTONEAREST);
-    if (!g_edgeGeometryValid || pt.x != g_edgeGeometryCursor.x ||
-        pt.y != g_edgeGeometryCursor.y || monitor != g_edgeGeometryMonitor ||
-        !EqualRect(&taskbarRect, &g_edgeGeometryTaskbar)) {
-        MONITORINFO info{};
-        info.cbSize = sizeof(info);
-        if (!GetMonitorInfoW(monitor, &info)) {
-            return;
-        }
-        g_edgeGeometry = info;
-        g_edgeGeometryCursor = pt;
-        g_edgeGeometryTaskbar = taskbarRect;
-        g_edgeGeometryMonitor = monitor;
-        g_edgeGeometryValid = true;
+    const auto& monitor = sample->monitor;
+    // Only the last physical row, never a monitor directly below.
+    if (sample->window.bottom <= monitor.bottom || !PtInRect(&monitor, pt) ||
+        pt.y != monitor.bottom - 1) {
+        g_lastEdgeCover.reset();
+        g_edgeRequested = false;
+        return;
     }
-    RECT const& monitorRect = g_edgeGeometry.rcMonitor;
 
-    // Bottom taskbars only; the hidden window hangs below the monitor. Keep
-    // the cursor on the monitor's final row so another monitor below cannot
-    // trigger this taskbar's reveal.
-    const bool onEdge = taskbarRect.bottom > monitorRect.bottom &&
-                        pt.y >= monitorRect.bottom - 1 &&
-                        pt.y < monitorRect.bottom && pt.x >= monitorRect.left &&
-                        pt.x < monitorRect.right;
-    HWND under = onEdge ? GetAncestor(WindowFromPoint(pt), GA_ROOT) : nullptr;
-    const bool shellArea = !under || under == taskbar;
-    const bool fullScreen =
-        !shellArea && IsFullScreenWindow(under, monitorRect);
-    if (!MotionPolicy::RequestEdge(onEdge, shellArea, fullScreen,
-                                   g_edgeRequested)) {
-        if (!onEdge || shellArea || fullScreen) {
+    // WindowFromPoint may dispatch WM_NCHITTEST and replace this window.
+    const auto under = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+    const auto cover = EdgeCoverAt(under, taskbar, monitor);
+    auto stillCurrent = [&] {
+        return !g_unloading && g_edgeTaskbar == taskbar &&
+               generation == Generation(taskbar) && g_primary.window == taskbar &&
+               g_primary.thread == GetCurrentThreadId() &&
+               g_primary.revision == revision;
+    };
+    if (!stillCurrent()) {
+        return;
+    }
+    TraceEdgeCover(cover);
+    const bool shell = cover == EdgeCover::Shell;
+    const bool fullscreen = cover == EdgeCover::Fullscreen;
+    if (!MotionPolicy::RequestEdge(true, shell, fullscreen, g_edgeRequested)) {
+        if (shell || fullscreen) {
             g_edgeRequested = false;
         }
         return;
     }
-    const UINT_PTR generation = Generation(taskbar);
+
     SendMessageW(taskbar, WM_NULL, 0, 0);
-    void* tray = g_primary.unhideThis;
-    if (tray && !g_unloading && g_primary.window == taskbar && generation &&
-        generation == Generation(taskbar) &&
-        FindWindowW(L"Shell_TrayWnd", nullptr) == taskbar) {
+    if (!stillCurrent() || g_edgeRequested || !g_primary.wndProcThis ||
+        FindWindowW(L"Shell_TrayWnd", nullptr) != taskbar ||
+        !IsTaskbarHiddenOnScreen(taskbar)) {
+        return;
+    }
+    if (void* tray = g_primary.unhideThis) {
         g_edgeRequested = true;
         TrayUI_Unhide_Original(tray, kUnhideFlagsNone, kUnhideRequestMouse);
     }
@@ -2574,7 +2665,7 @@ void EdgePollTimerProc() {
 
 // Must run on the taskbar UI thread; the timer fires there.
 void StartEdgePoll(HWND taskbar) {
-    g_edgeGeometryValid = false;
+    g_lastEdgeCover.reset();
     if (!g_ready.edge || g_unloading || !g_settings.revealAlongWholeEdge ||
         !Generation(taskbar)) {
         return;
@@ -2605,7 +2696,7 @@ void StartEdgePoll(HWND taskbar) {
 }
 
 void StopEdgePoll() {
-    g_edgeGeometryValid = false;
+    g_lastEdgeCover.reset();
     if (g_edgePollTimer) {
         KillTimer(g_edgeTaskbar, g_edgePollTimer);
         g_edgePollTimer = 0;
@@ -2641,7 +2732,8 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
         }
     }
 
-    if (!Generation(hWnd)) {
+    const auto generation = Generation(hWnd);
+    if (!generation) {
         return;
     }
     if (!OwnsWindow(GetTaskbarDispatchWindow(hWnd))) {
@@ -2668,12 +2760,15 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
         if (hWnd != g_syncHide.hWnd ||
             g_syncHide.generation != Generation(hWnd)) {
             auto other = GetTaskbarMotionTarget(hWnd);
-            SlideNative(pThis, hWnd, rect, monitor, show, false, other.element);
+            if (generation == Generation(hWnd)) {
+                SlideNative(pThis, hWnd, rect, monitor, show, false, other.element);
+            }
             return;
         }
         if (show) {
+            // Save only value data. The outer SlideWindow call remains on
+            // the stack and owns the native receiver for this generation.
             g_syncHide.revealRequested = true;
-            g_syncHide.trayUi = pThis;
             g_syncHide.revealRect = *rect;
             g_syncHide.revealMonitor = monitor;
         }
@@ -2682,6 +2777,9 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
     }
 
     MotionTarget target = GetTaskbarMotionTarget(hWnd);
+    if (generation != Generation(hWnd)) {
+        return;
+    }
     if (!target) {
         Trace(L"-> native: no motion target (%s)", g_targetFailure);
         SlideNative(pThis, hWnd, rect, monitor, show, animate, nullptr);
@@ -3046,7 +3144,9 @@ bool DispatchWindowWork(HWND window, UINT_PTR cleanupGeneration = 0) {
                             nullptr);
     }
     requested.store(0);
-    UnhookWindowsHookEx(hook);
+    if (!UnhookWindowsHookEx(hook)) {
+        g_detachFailed = true;
+    }
     return completed.load() == id;
 }
 
@@ -3077,6 +3177,7 @@ void ApplyInitialStateOnUiThread(HWND hWnd) {
         return;
     }
 
+    const auto generation = Generation(hWnd);
     if (!g_slideIds.contains(hWnd)) {
         RemovePropW(hWnd, kRevealAnimatingProperty);
         RemovePropW(hWnd, kHideAnimatingProperty);
@@ -3090,12 +3191,16 @@ void ApplyInitialStateOnUiThread(HWND hWnd) {
         }
         StartEdgePoll(hWnd);
     }
-    if (!Generation(hWnd) || !OwnsWindow(GetTaskbarDispatchWindow(hWnd)) ||
+    if (!generation || Generation(hWnd) != generation ||
+        !OwnsWindow(GetTaskbarDispatchWindow(hWnd)) ||
         g_unloading || PendingKindFor(hWnd) || g_syncHide.active) {
         return;
     }
 
     MotionTarget target = GetTaskbarMotionTarget(hWnd);
+    if (Generation(hWnd) != generation || g_unloading) {
+        return;
+    }
     const bool hidden = IsTaskbarHiddenOnScreen(hWnd);
     Trace(L"load: taskbar %p hidden=%d target=%d (%s)", hWnd, hidden,
           static_cast<bool>(target), target ? L"ok" : g_targetFailure);
@@ -3108,7 +3213,9 @@ void ApplyInitialStateOnUiThread(HWND hWnd) {
         target.element.OpacityTransition(nullptr);
     } catch (...) {
     }
-    SetRestingState(hWnd, target.element, !hidden);
+    if (Generation(hWnd) == generation && !g_unloading) {
+        SetRestingState(hWnd, target.element, !hidden);
+    }
 }
 
 UINT g_cleanupMessage = 0;
@@ -3137,7 +3244,6 @@ void CleanupWindow(HWND window, UINT_PTR generation, bool destroying) {
     if (g_syncHide.active && g_syncHide.hWnd == window &&
         g_syncHide.generation == generation) {
         g_syncHide.revealRequested = false;
-        g_syncHide.trayUi = nullptr;
     }
     CancelPendingAnimation(window);
     StopScalePop(window);
@@ -3257,6 +3363,7 @@ void CleanupTrackedWindows() {
     if (!remaining) {
         Trace(L"cleanup complete");
     } else {
+        g_detachFailed = true;
         Wh_Log(L"cleanup incomplete for %zu taskbar windows", remaining);
     }
 }
@@ -3626,6 +3733,10 @@ void StopSymbolRetry() {
 }  // namespace
 
 BOOL Wh_ModInit() {
+    if (g_detachFailed) {
+        Wh_Log(L"Previous callback cleanup failed. Restart Explorer before reload.");
+        return FALSE;
+    }
     LoadSettings();
     g_unloading.store(false, std::memory_order_release);
     // Windhawk may reuse the mapped DLL across reloads; clear hook state.
@@ -3696,6 +3807,16 @@ void Wh_ModBeforeUninit() {
 }
 
 void Wh_ModUninit() {
+    if (g_detachFailed) {
+        HMODULE self = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_PIN,
+                               reinterpret_cast<LPCWSTR>(&__ImageBase), &self)) {
+            Wh_Log(L"Callback still registered. Keeping mod mapped until process exit.");
+        } else {
+            Wh_Log(L"Failed to retain callback code (%lu)", GetLastError());
+        }
+    }
     if (g_taskbarModule) {
         FreeLibrary(std::exchange(g_taskbarModule, nullptr));
     }

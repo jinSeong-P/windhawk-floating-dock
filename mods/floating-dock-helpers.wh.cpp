@@ -2,7 +2,7 @@
 // @id              floating-dock-helpers
 // @name            Floating Dock Helpers
 // @description     macOS-style layout for a floating Windows 11 taskbar (tray next to the centered dock), hot corners for Start and Show desktop, Quick Settings that follows the tray
-// @version         1.0.13
+// @version         1.0.14
 // @author          jinSeong-P
 // @github          https://github.com/jinSeong-P
 // @homepage        https://github.com/jinSeong-P/windhawk-floating-dock
@@ -92,11 +92,13 @@ taskbar mods in the official ramensoftware/windhawk-mods repository.
 #include <cmath>
 #include <climits>
 #include <cstdarg>
+#include <cstdint>
 #include <cwchar>
 #include <initializer_list>
 #include <mutex>
 #include <optional>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <windows.h>
@@ -462,6 +464,29 @@ using winrt::Windows::UI::Xaml::Media::VisualTreeHelper;
 // BEGIN PORTABLE POLICY
 namespace DockPolicy {
 
+enum class PanelKind {
+    None,
+    Start,
+    Search,
+    Quick,
+    Notifications,
+    Overflow,
+    Menu,
+    TaskView,
+};
+
+// Only a stable single panel may skip discovery. Notification Center
+// shares its host with jump lists, and menus require owner/popup checks.
+constexpr bool CanValidatePanel(PanelKind kind, bool held, bool transitioning,
+                                bool dirty, size_t records,
+                                std::uint64_t elapsedMs) {
+    if (!held || transitioning || dirty || records != 1 || elapsedMs >= 400) {
+        return false;
+    }
+    return kind == PanelKind::Start || kind == PanelKind::Search ||
+           kind == PanelKind::Quick || kind == PanelKind::Overflow;
+}
+
 constexpr bool ShouldDeferClip(bool hidden, bool revealAnimating) {
     return hidden || revealAnimating;
 }
@@ -533,6 +558,39 @@ constexpr Action DecideRegion(Ownership owner, bool sameCandidate) {
         return Action::Yield;
     }
     return sameCandidate ? Action::Skip : Action::Apply;
+}
+
+// A cache entry describes only a successful write. It never proves that
+// the HWND still has our region; that requires an exact live comparison.
+struct RegionKey {
+    std::uintptr_t window;
+    std::uintptr_t bridge;
+    std::uintptr_t ownerGeneration;
+    std::uint64_t partsGeneration;
+    std::array<long, 2> origin;
+    std::array<long, 4> windowRect;
+    double scale;
+    std::array<long, 4> dock;
+    std::array<long, 4> tray;
+    int dockRadius;
+    int trayRadius;
+    std::array<float, 4> dockDip;
+    std::array<float, 4> trayDip;
+
+    bool operator==(const RegionKey& other) const {
+        return window == other.window && bridge == other.bridge &&
+               ownerGeneration == other.ownerGeneration &&
+               partsGeneration == other.partsGeneration &&
+               origin == other.origin && windowRect == other.windowRect &&
+               scale == other.scale && dock == other.dock && tray == other.tray &&
+               dockRadius == other.dockRadius && trayRadius == other.trayRadius &&
+               dockDip == other.dockDip && trayDip == other.trayDip;
+    }
+};
+
+bool CanReuseRegion(const std::optional<RegionKey>& applied,
+                    const RegionKey& candidate, Ownership owner) {
+    return owner == Ownership::Ours && applied && *applied == candidate;
 }
 
 constexpr bool RetainAfterRestore(Ownership owner, bool restored) {
@@ -610,7 +668,8 @@ bool AcceptSample(Recovery& state, bool valid, unsigned long long tick) {
 namespace {
 
 namespace ShellAbi {
-constexpr int kTaskBandSiteLimit = 20;
+// The original shell ABI search included indices 0 through 20.
+constexpr size_t kTaskBandSiteLimit = 21;
 constexpr int kTaskbarPartSearchDepth = 24;
 constexpr int kButtonSearchDepth = 16;
 constexpr wchar_t kPresetMarker[] = L"FloatingDockHelpers.CenteredTray";
@@ -660,6 +719,10 @@ struct Settings {
 
 Settings g_settings;
 std::atomic<bool> g_unloading{false};
+// A registered callback can be invoked again even after the active calls
+// drain. If detachment actually failed, keep its code mapped until exit
+// and refuse to reuse this instance with stale UI state.
+std::atomic<bool> g_detachFailed{false};
 
 // Unhooking prevents new dispatches, but a timed-out startup or nested
 // cleanup can leave a callback on the UI thread's stack.
@@ -1380,14 +1443,12 @@ bool IsTaskbarHiddenOnScreen(HWND hWnd) {
         return true;
     }
 
-    const LONGLONG windowArea =
-        static_cast<LONGLONG>(windowRect.right - windowRect.left) *
-        (windowRect.bottom - windowRect.top);
-    const LONGLONG visibleArea =
-        static_cast<LONGLONG>(visible.right - visible.left) *
-        (visible.bottom - visible.top);
-
-    return windowArea > 0 && visibleArea * 4 < windowArea;
+    auto area = [](RECT const& r) -> ULONGLONG {
+        return (static_cast<LONGLONG>(r.right) - r.left) *
+               static_cast<ULONGLONG>(static_cast<LONGLONG>(r.bottom) - r.top);
+    };
+    const auto total = area(windowRect);
+    return total && area(visible) <= (total - 1) / 4;
 }
 
 // -----------------------------------------------------------------------------
@@ -1451,14 +1512,23 @@ XamlRoot XamlRootFromTaskbarHostSharedPtr(void* taskbarHostSharedPtr[2]) {
 }
 
 void* FindTaskListWndSite(void* taskBand, void* vftable) {
-    void* site = taskBand;
-    for (int i = 0; *reinterpret_cast<void**>(site) != vftable; i++) {
-        if (i == ShellAbi::kTaskBandSiteLimit) {
+    // Private shell layouts vary. Probe a bounded copy so a changed layout
+    // or an inaccessible page cannot fault Explorer during the search.
+    std::array<void*, ShellAbi::kTaskBandSiteLimit> slots{};
+    const bool copied = ReadProcessMemory(GetCurrentProcess(), taskBand,
+                                          slots.data(), sizeof(slots), nullptr);
+    for (size_t index = 0; index < slots.size(); ++index) {
+        auto site = static_cast<void**>(taskBand) + index;
+        // A valid early slot can precede an inaccessible page boundary.
+        if (!copied && !ReadProcessMemory(GetCurrentProcess(), site, &slots[index],
+                                          sizeof(void*), nullptr)) {
             return nullptr;
         }
-        site = reinterpret_cast<void**>(site) + 1;
+        if (slots[index] == vftable) {
+            return site;
+        }
     }
-    return site;
+    return nullptr;
 }
 
 XamlRoot GetPrimaryTaskbarXamlRoot(HWND taskbarWnd) {
@@ -1468,7 +1538,9 @@ XamlRoot GetPrimaryTaskbarXamlRoot(HWND taskbarWnd) {
 
     HWND taskSwitchWnd =
         reinterpret_cast<HWND>(GetPropW(taskbarWnd, L"TaskbandHWND"));
-    if (!taskSwitchWnd) {
+    DWORD process = 0;
+    if (!taskSwitchWnd || !GetWindowThreadProcessId(taskSwitchWnd, &process) ||
+        process != GetCurrentProcessId()) {
         return nullptr;
     }
 
@@ -1526,23 +1598,25 @@ struct PartShift {
 
     void Restore() noexcept {
         try {
-            auto part = element.get();
-            if (Owns(part)) {
-                auto current = transform;
-                current.TranslateX(originalX);
-                if (replaced &&
+            // XAML getters and setters can dispatch cleanup reentrantly.
+            // Keep the old transform alive without clearing a newer owner.
+            auto saved = std::exchange(*this, PartShift{});
+            auto part = saved.element.get();
+            if (saved.Owns(part)) {
+                auto current = saved.transform;
+                current.TranslateX(saved.originalX);
+                if (saved.replaced && part.RenderTransform() == current &&
                     DockPolicy::ShouldRestorePreviousTransform(
-                        replaced, current.ScaleX(), current.ScaleY(),
+                        saved.replaced, current.ScaleX(), current.ScaleY(),
                         current.TranslateY(), current.Rotation(),
                         current.SkewX(), current.SkewY(), current.CenterX(),
                         current.CenterY())) {
-                    part.RenderTransform(previous);
+                    part.RenderTransform(saved.previous);
                 }
             }
         } catch (...) {
             Trace(L"transform restoration unavailable");
         }
-        *this = {};
     }
 
     void Apply(FrameworkElement const& part, double x) {
@@ -1560,11 +1634,14 @@ struct PartShift {
             transform = current;
             originalX = current.TranslateX();
         }
-        if (!transform) {
+        auto current = transform;
+        if (!current) {
             return;
         }
-        transform.TranslateX(x);
-        writtenX = x;
+        current.TranslateX(x);
+        if (transform == current) {
+            writtenX = x;
+        }
     }
 };
 
@@ -1981,7 +2058,7 @@ void StopRegionNudge() {
             winrt::Windows::UI::Xaml::Media::CompositionTarget::Rendering(
                 g_regionNudgeToken);
         } catch (...) {
-            g_cleanupFailed = true;
+            g_detachFailed = true;
         }
         g_regionNudgeToken = {};
     }
@@ -2052,11 +2129,15 @@ void UpdateGroupedLayout(bool syncLayout) {
     if (!EnsureParts()) {
         return;
     }
+    const auto generation = g_partsGeneration;
+    auto expired = [&] {
+        return generation != g_partsGeneration || g_cleaning || g_unloading.load();
+    };
     try {
         auto root = g_parts.root.get();
         auto dock = g_parts.dock.get();
         auto tray = g_parts.tray.get();
-        if (!root || !dock || !tray) {
+        if (!root || !dock || !tray || expired()) {
             return;
         }
         if (g_parts.nestedTray) {
@@ -2108,8 +2189,19 @@ void UpdateGroupedLayout(bool syncLayout) {
             std::round((rootWidth - (dockWidth + gap + trayWidth)) / 2);
 
         const double trayShift = groupLeft + dockWidth + gap - trayLeft;
+        if (expired()) {
+            return;
+        }
         g_dockShift.Apply(dock, groupLeft - dockLeft);
+        if (expired()) {
+            g_dockShift.Restore();
+            return;
+        }
         g_trayShift.Apply(tray, trayShift);
+        if (expired()) {
+            ResetGroupedLayout();
+            return;
+        }
         g_parts.lastInputs = inputs;
         g_trayShiftDip = trayShift;
 
@@ -2119,7 +2211,9 @@ void UpdateGroupedLayout(bool syncLayout) {
         if (syncLayout) {
             root.UpdateLayout();
         }
-        NudgeRegionAfterRender();
+        if (!expired()) {
+            NudgeRegionAfterRender();
+        }
 
         Trace(L"grouped layout: width %.1f, dock %.1f+%.1f, tray %.1f+%.1f "
               L"-> group at %.1f",
@@ -2229,6 +2323,10 @@ LRESULT CALLBACK CornerWndProc(HWND hWnd,
                                UINT message,
                                WPARAM wParam,
                                LPARAM lParam) {
+    UiCallback active;
+    if (g_unloading) {
+        return DefWindowProcW(hWnd, message, wParam, lParam);
+    }
     switch (message) {
     case WM_MOUSEACTIVATE:
         // Keep the focus (and an open Start menu) where it is.
@@ -2307,14 +2405,14 @@ void DestroyCornerTargets() {
     for (HWND& hWnd : g_cornerWnd) {
         if (hWnd) {
             if (IsWindow(hWnd) && !DestroyWindow(hWnd)) {
-                g_cleanupFailed = true;
+                g_detachFailed = true;
             }
             hWnd = nullptr;
         }
     }
     if (g_cornerClass) {
         if (!UnregisterClassW(kCornerClassName, ModuleInstance())) {
-            g_cleanupFailed = true;
+            g_detachFailed = true;
         }
         g_cornerClass = 0;
     }
@@ -2642,10 +2740,27 @@ std::optional<CornerPlacement> MeasureCorners(double scale) {
     return placement;
 }
 
+struct UiOwner {
+    HWND taskbar = nullptr;
+    HWND dispatch = nullptr;
+    DWORD thread = 0;
+    UINT_PTR generation = 0;
+};
+
+std::mutex g_ownerMutex;
+UiOwner g_owner;
+UINT_PTR g_nextGeneration = 0;
+
+UiOwner CurrentOwner() {
+    std::lock_guard guard(g_ownerMutex);
+    return g_owner;
+}
+
 struct TaskbarWindowRegion {
     HWND window = nullptr;
     HRGN original = nullptr;
     HRGN applied = nullptr;
+    std::optional<DockPolicy::RegionKey> appliedKey;
     bool originalCaptured = false;
     bool hadOriginal = false;
     bool external = false;
@@ -2728,6 +2843,7 @@ DockPolicy::Ownership RegionOwner() {
     // Yield for this HWND, including when someone removed our region.
     // A pending restore must not block migration to a replacement window.
     if (owner == Ownership::External) {
+        state.appliedKey.reset();
         state.external = true;
         state.restorePending = false;
     }
@@ -2738,6 +2854,7 @@ bool g_regionBusy = false;
 
 void RestoreIntegratedWindowRegion() {
     auto& state = g_taskbarWindowRegion;
+    state.appliedKey.reset();
     if (!state.originalCaptured || state.external || g_regionBusy) {
         return;
     }
@@ -2767,6 +2884,10 @@ void RestoreIntegratedWindowRegion() {
     }
     if (DockPolicy::RetainAfterRestore(owner, restored)) {
         state.restorePending = true;
+        // Cleanup can run inside SetWindowRgn while restoration is blocked.
+        if (!CurrentOwner().dispatch) {
+            g_cleanupFailed = true;
+        }
         Trace(L"integrated region: restore pending");
         return;
     }
@@ -2873,42 +2994,78 @@ void UpdateIntegratedWindowRegion() {
         (!state.originalCaptured && !CaptureTaskbarWindowRegion(window))) {
         return;
     }
-    const int baseX = geometry->bridgeOrigin.x - geometry->windowRect.left;
-    const int baseY = geometry->bridgeOrigin.y - geometry->windowRect.top;
-    auto screenRect = [&](winrt::Windows::Foundation::Rect const& bounds) {
-        const int left =
-            baseX + static_cast<int>(std::lround(bounds.X * geometry->scale));
-        const int top =
-            baseY + static_cast<int>(std::lround(bounds.Y * geometry->scale));
-        // Round both endpoints in the same coordinate space. Rounding a
-        // fractional origin and a width separately can shift the far edge.
-        const int right =
-            baseX +
-            std::lround((double(bounds.X) + bounds.Width) * geometry->scale);
-        const int bottom =
-            baseY +
-            std::lround((double(bounds.Y) + bounds.Height) * geometry->scale);
-        return RECT{left, top, right, bottom};
+    // Round endpoints independently in bridge space before translating.
+    // Reject invalid values before narrowing to a GDI coordinate.
+    auto toPixels = [&](const auto& bounds, RECT& result) {
+        const double baseX = double(geometry->bridgeOrigin.x) -
+                             geometry->windowRect.left;
+        const double baseY = double(geometry->bridgeOrigin.y) -
+                             geometry->windowRect.top;
+        auto project = [&](double base, double value, LONG& pixel) {
+            const double mapped = base + std::round(value * geometry->scale);
+            if (!std::isfinite(mapped) || mapped < LONG_MIN || mapped > LONG_MAX) {
+                return false;
+            }
+            pixel = static_cast<LONG>(mapped);
+            return true;
+        };
+        return project(baseX, bounds.X, result.left) &&
+               project(baseY, bounds.Y, result.top) &&
+               project(baseX, double(bounds.X) + bounds.Width, result.right) &&
+               project(baseY, double(bounds.Y) + bounds.Height, result.bottom);
     };
-
+    RECT dockRect{}, trayRect{};
+    if (!toPixels(dockBounds, dockRect) || !toPixels(trayBounds, trayRect)) {
+        RestoreIntegratedWindowRegion();
+        return;
+    }
+    const int dockRadius =
+        std::lround(kIntegratedDockCornerRadiusDip * geometry->scale);
+    const int trayRadius =
+        std::lround(kIntegratedTrayCornerRadiusDip * geometry->scale);
+    auto edges = [](RECT r) {
+        return std::array<long, 4>{r.left, r.top, r.right, r.bottom};
+    };
+    const auto ui = CurrentOwner();
+    const DockPolicy::RegionKey key{
+        reinterpret_cast<UINT_PTR>(window),
+        reinterpret_cast<UINT_PTR>(geometry->bridge),
+        ui.generation,
+        snapshot.generation,
+        {geometry->bridgeOrigin.x, geometry->bridgeOrigin.y},
+        edges(geometry->windowRect),
+        geometry->scale,
+        edges(dockRect),
+        edges(trayRect),
+        dockRadius,
+        trayRadius,
+        {dockBounds.X, dockBounds.Y, dockBounds.Width, dockBounds.Height},
+        {trayBounds.X, trayBounds.Y, trayBounds.Width, trayBounds.Height},
+    };
+    auto stale = [&] {
+        return !ui.generation || ui.generation != CurrentOwner().generation ||
+               snapshot.generation != g_partsGeneration || DeferTaskbarClip(window);
+    };
+    const auto owner = RegionOwner();
+    if (owner == DockPolicy::Ownership::External) {
+        return;
+    }
+    if (owner == DockPolicy::Ownership::Unknown || stale()) {
+        RestoreIntegratedWindowRegion();
+        return;
+    }
+    if (DockPolicy::CanReuseRegion(state.appliedKey, key, owner)) {
+        return;
+    }
+    state.appliedKey.reset();
     HRGN region = CreateRectRgn(0, 0, 0, 0);
     if (!region) {
         Trace(L"integrated region allocation failed (%lu)", GetLastError());
         RestoreIntegratedWindowRegion();
         return;
     }
-    const RECT dockRect = screenRect(dockBounds);
-    const RECT trayRect = screenRect(trayBounds);
-    if (!AddRoundedRegion(
-            region, dockRect,
-            static_cast<int>(
-                std::lround(kIntegratedDockCornerRadiusDip * geometry->scale)),
-            L"dock") ||
-        !AddRoundedRegion(
-            region, trayRect,
-            static_cast<int>(
-                std::lround(kIntegratedTrayCornerRadiusDip * geometry->scale)),
-            L"tray")) {
+    if (!AddRoundedRegion(region, dockRect, dockRadius, L"dock") ||
+        !AddRoundedRegion(region, trayRect, trayRadius, L"tray")) {
         DeleteObject(region);
         Trace(
             L"integrated region skipped: could not measure both visible parts");
@@ -2916,16 +3073,17 @@ void UpdateIntegratedWindowRegion() {
         return;
     }
 
-    const auto owner = RegionOwner();
-    HRGN previous = state.applied ? state.applied : state.original;
-    const auto action =
-        DockPolicy::DecideRegion(owner, previous && EqualRgn(previous, region));
-    const bool stale =
-        snapshot.generation != g_partsGeneration || DeferTaskbarClip(window);
-    if (action != DockPolicy::Action::Apply || stale) {
+    if (stale()) {
         DeleteObject(region);
-        if (action == DockPolicy::Action::Retry || stale) {
-            RestoreIntegratedWindowRegion();
+        RestoreIntegratedWindowRegion();
+        return;
+    }
+    HRGN previous = state.applied ? state.applied : state.original;
+    if (DockPolicy::DecideRegion(owner, previous && EqualRgn(previous, region)) ==
+        DockPolicy::Action::Skip) {
+        DeleteObject(region);
+        if (state.applied) {
+            state.appliedKey = key;
         }
         return;
     }
@@ -2952,10 +3110,11 @@ void UpdateIntegratedWindowRegion() {
         DeleteObject(g_taskbarWindowRegion.applied);
     }
     g_taskbarWindowRegion.applied = applied;
-    if (snapshot.generation != g_partsGeneration || DeferTaskbarClip(window)) {
+    if (stale()) {
         RestoreIntegratedWindowRegion();
         return;
     }
+    state.appliedKey = key;
     Trace(L"integrated region set on %p: dock [%ld,%ld-%ld,%ld], tray "
           L"[%ld,%ld-%ld,%ld], root %.1fx%.1f offset %.1f,%.1f DPI scale %.2f",
           window, dockRect.left, dockRect.top, dockRect.right, dockRect.bottom,
@@ -3078,22 +3237,6 @@ void SyncPanelTimer();
 void StartFlyoutPlacement();
 void StopFlyoutPlacement();
 
-struct UiOwner {
-    HWND taskbar = nullptr;
-    HWND dispatch = nullptr;
-    DWORD thread = 0;
-    UINT_PTR generation = 0;
-};
-
-std::mutex g_ownerMutex;
-UiOwner g_owner;
-UINT_PTR g_nextGeneration = 0;
-
-UiOwner CurrentOwner() {
-    std::lock_guard guard(g_ownerMutex);
-    return g_owner;
-}
-
 bool LocalWindow(HWND window, DWORD thread) {
     DWORD process = 0;
     return thread && GetWindowThreadProcessId(window, &process) == thread &&
@@ -3122,16 +3265,7 @@ void StopUiTimer(UINT_PTR id) {
 }
 // Included inside the Explorer implementation namespace. All mutable state
 // and callbacks belong to the primary taskbar's XAML dispatcher thread.
-enum class PanelKind {
-    None,
-    Start,
-    Search,
-    Quick,
-    Notifications,
-    Overflow,
-    Menu,
-    TaskView,
-};
+using DockPolicy::PanelKind;
 constexpr wchar_t kPanelHold[] = L"FloatingDock.PanelHold.v1";
 constexpr wchar_t kPanelEpoch[] = L"FloatingDock.PanelEpoch.v1";
 constexpr wchar_t kPanelReady[] = L"FloatingDock.PanelBridgeReady.v1";
@@ -3167,6 +3301,7 @@ UINT_PTR g_panelCancelTimer = 0;
 
 struct PanelCounters {
     ULONGLONG searches = 0;
+    ULONGLONG validated = 0;
     ULONGLONG timers = 0;
     ULONGLONG events = 0;
     ULONGLONG coalesced = 0;
@@ -3177,6 +3312,7 @@ struct PanelCounters {
 
 PanelCounters g_panelCounters;
 bool g_panelReconciling = false;
+ULONGLONG g_lastPanelDiscovery = 0;
 // Written by the symbol retry thread as well as the taskbar UI thread.
 std::atomic<bool> g_trayClicksHooked{false};
 bool g_trayPointRegistered = false;
@@ -3209,11 +3345,12 @@ bool ClosedOrCloaked(HWND window) {
 
 void ClearPendingPanelActivation() {
     g_pendingPanelActivation = {};
-    if (g_panelKeyboardHook && !UnhookWindowsHookEx(g_panelKeyboardHook)) {
-        g_cleanupFailed = true;
-    }
-    if (g_panelMouseHook && !UnhookWindowsHookEx(g_panelMouseHook)) {
-        g_cleanupFailed = true;
+    // Windows can remove a timed-out low-level hook before we cancel it.
+    for (HHOOK hook : {g_panelKeyboardHook, g_panelMouseHook}) {
+        if (hook && !UnhookWindowsHookEx(hook) &&
+            GetLastError() != ERROR_INVALID_HOOK_HANDLE) {
+            g_detachFailed = true;
+        }
     }
     g_panelKeyboardHook = g_panelMouseHook = nullptr;
     if (g_panelCancelTimer) {
@@ -3274,9 +3411,13 @@ std::wstring PanelProcessName(DWORD pid) {
         return {};
     }
     const wchar_t* filename = wcsrchr(path, L'\\');
-    std::wstring name = filename ? filename + 1 : path;
-    g_panelProcesses.push_back({pid, process, name});
-    return name;
+    try {
+        g_panelProcesses.push_back({pid, process, filename ? filename + 1 : path});
+    } catch (...) {
+        CloseHandle(process);
+        throw;
+    }
+    return g_panelProcesses.back().name;
 }
 
 bool PanelPopupOwnedBy(HWND window, HWND owner) {
@@ -3472,7 +3613,44 @@ void SetPanelHold(bool hold) {
     }
 }
 
-void ReconcilePanels() {
+bool ValidateHeldPanel() {
+    const auto& session = g_panelSession;
+    const bool transitioning = session.requested != PanelKind::None ||
+                               session.deadline || g_pendingPanelActivation.requestId ||
+                               g_panelCancelTimer || g_panelCancellation;
+    const bool dirty = g_panelEventDirty || g_xamlPopupDirty ||
+                       g_quickSettingsDirty || g_panelEventTimer;
+    if (!DockPolicy::CanValidatePanel(session.current, session.held,
+                                      transitioning, dirty, g_panelRegistry.size(),
+                                      GetTickCount64() - g_lastPanelDiscovery)) {
+        return false;
+    }
+
+    const auto epoch = reinterpret_cast<HANDLE>(g_holdSessionId);
+    const auto record = g_panelRegistry.front();
+    DWORD pid = 0;
+    if (!epoch || !GetPropW(g_taskbar, kPanelReady) ||
+        GetPropW(g_taskbar, kPanelEpoch) != epoch ||
+        GetPropW(g_taskbar, kPanelHold) != epoch ||
+        record.kind != session.current || record.window != session.window ||
+        !record.thread || !record.process ||
+        GetWindowThreadProcessId(record.window, &pid) != record.thread ||
+        pid != record.process || !PanelVisible(record.window)) {
+        return false;
+    }
+
+    const wchar_t* expected = L"Windows.UI.Core.CoreWindow";
+    if (record.kind == PanelKind::Quick) {
+        expected = kQuickSettingsClass;
+    } else if (record.kind == PanelKind::Overflow) {
+        expected = L"TopLevelWindowForOverflowXamlIsland";
+    }
+    wchar_t cls[96]{};
+    return GetClassNameW(record.window, cls, ARRAYSIZE(cls)) &&
+           wcscmp(cls, expected) == 0;
+}
+
+void ReconcilePanels(bool safetyTick = false) {
     if (!g_panelCoordinatorStarted || g_panelReconciling ||
         g_unloading.load()) {
         return;
@@ -3485,7 +3663,18 @@ void ReconcilePanels() {
         }
     } finish;
 
+    if (safetyTick && ValidateHeldPanel()) {
+        if (g_settings.traceToFile) {
+            ++g_panelCounters.validated;
+        }
+        return;
+    }
+    const auto started = GetTickCount64();
     DiscoverPanelWindows();
+    if (!g_panelCoordinatorStarted || g_unloading || g_cleaning) {
+        return;
+    }
+    g_lastPanelDiscovery = started;
     PanelKind actual = PanelKind::None;
     // Prefer the requested target, then the current target; Start's SearchHost
     // proxy isn't a second visible panel. We never count it beside Start.
@@ -3886,7 +4075,7 @@ void DetachPanelInput() {
                                PanelHandlerInspectable());
         }
     } catch (...) {
-        g_cleanupFailed = true;
+        g_detachFailed = true;
         Trace(L"panel input removal failed");
     }
     g_panelInputRoot = {};
@@ -3943,9 +4132,18 @@ void AttachPanelInput() {
             }
         });
     g_panelHandlerBox = winrt::box_value(g_panelPointerHandler);
-    root.AddHandler(UIElement::PointerPressedEvent(), PanelHandlerInspectable(),
-                    true);
     g_panelInputRoot = winrt::make_weak(root);
+    // Keep the handler alive even if a nested cleanup clears the globals.
+    auto handler = PanelHandlerInspectable();
+    root.AddHandler(UIElement::PointerPressedEvent(), handler, true);
+    if (handler != g_panelHandlerBox) {
+        try {
+            root.RemoveHandler(UIElement::PointerPressedEvent(), handler);
+        } catch (...) {
+            g_detachFailed = true;
+        }
+        return;
+    }
     Trace(L"panel input attached root=%p", winrt::get_abi(root));
 }
 
@@ -3956,7 +4154,7 @@ void CALLBACK PanelTimerProc(HWND, UINT, UINT_PTR, DWORD) {
     if (g_settings.traceToFile) {
         ++g_panelCounters.timers;
     }
-    ReconcilePanels();
+    ReconcilePanels(true);
     CompletePanelActivation();
     SyncPanelTimer();
 }
@@ -4056,6 +4254,7 @@ void StartPanelCoordinator() {
 
 void StopPanelCoordinator() {
     g_panelCoordinatorStarted = false;
+    g_lastPanelDiscovery = 0;
     ClearPendingPanelActivation();
     if (g_panelTimer) {
         StopUiTimer(g_panelTimer);
@@ -4346,7 +4545,7 @@ void StopFlyoutPlacement() {
          {&g_flyoutShowHook, &g_flyoutUncloakHook, &g_flyoutMenuHook}) {
         if (*hook) {
             if (!UnhookWinEvent(*hook)) {
-                g_cleanupFailed = true;
+                g_detachFailed = true;
             }
             *hook = nullptr;
         }
@@ -4568,12 +4767,12 @@ void CALLBACK PollTimerProc(HWND, UINT, UINT_PTR, DWORD) try {
         }
         if (now >= g_panelCounters.nextSummary) {
             Trace(
-                L"efficiency searches=%llu timers=%llu events=%llu coalesced=%llu mouse=%llu keyboard=%llu hooks=%d active=%d bridge=%d",
+                L"efficiency searches=%llu timers=%llu events=%llu coalesced=%llu mouse=%llu keyboard=%llu hooks=%d active=%d bridge=%d validated=%llu",
                 g_panelCounters.searches, g_panelCounters.timers,
                 g_panelCounters.events, g_panelCounters.coalesced,
                 g_panelCounters.mouse, g_panelCounters.keyboard,
                 !!g_panelMouseHook + !!g_panelKeyboardHook, !!g_panelTimer,
-                ready);
+                ready, g_panelCounters.validated);
             g_panelCounters = {};
             g_panelCounters.nextSummary = now + kPanelMetricsWindowMs;
         }
@@ -4746,6 +4945,9 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
         return;
     }
     const auto generation = CurrentOwner().generation;
+    if (!generation || g_taskbar != hWnd) {
+        return;
+    }
     // A nested show can return before Motion has actually reversed the
     // outer hide. Keep the clip off until that native call unwinds.
     const bool outerHide = g_hiding;
@@ -4769,6 +4971,10 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
         RestoreIntegratedWindowRegion();
     }
 
+    // Placement and SetWindowRgn can destroy the original taskbar.
+    if (CurrentOwner().generation != generation || g_taskbar != hWnd) {
+        return;
+    }
     TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, show, animate);
     if (CurrentOwner().generation != generation) {
         return;
@@ -4825,7 +5031,9 @@ bool DispatchStart(HWND taskbar) {
         SendMessageTimeoutW(window, start, reinterpret_cast<WPARAM>(taskbar), 0,
                             SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
                             kStartupTimeoutMs, nullptr);
-        UnhookWindowsHookEx(hook);
+        if (!UnhookWindowsHookEx(hook)) {
+            g_detachFailed = true;
+        }
     }
     const auto owner = CurrentOwner();
     return owner.taskbar == taskbar && owner.dispatch == window &&
@@ -4892,7 +5100,7 @@ void WINAPI CleanupOnUiThread(PVOID) {
     g_alignmentApplied = false;
     if (!RemoveWindowSubclass(owner.dispatch, DispatchSubclass,
                               owner.generation)) {
-        g_cleanupFailed = true;
+        g_detachFailed = true;
     }
     std::lock_guard guard(g_ownerMutex);
     g_taskbar = nullptr;
@@ -5197,6 +5405,10 @@ void Uninitialize() {
 }  // namespace QsHostLoader
 
 BOOL Wh_ModInit() {
+    if (g_detachFailed) {
+        Wh_Log(L"Previous callback cleanup failed. Restart Explorer before reload.");
+        return FALSE;
+    }
     if (QsPanelEscape::detail::IsShellHostProcess()) {
         g_settings.traceToFile = Wh_GetIntSetting(L"traceToFile") != 0;
         DockFlyout::Reset();
@@ -5297,7 +5509,9 @@ void Wh_ModBeforeUninit() {
             nullptr, owner.thread);
         if (hook) {
             SendMessageW(owner.dispatch, CleanupMessage(), owner.generation, 0);
-            UnhookWindowsHookEx(hook);
+            if (!UnhookWindowsHookEx(hook)) {
+                g_detachFailed = true;
+            }
         }
     }
     constexpr DWORD kDrainIntervalMs = 1;
@@ -5305,7 +5519,10 @@ void Wh_ModBeforeUninit() {
         Sleep(kDrainIntervalMs);
     }
     DockFlyout::Clear();
-    if (CurrentOwner().dispatch || g_cleanupFailed) {
+    if (CurrentOwner().dispatch) {
+        g_detachFailed = true;
+    }
+    if (g_detachFailed || g_cleanupFailed) {
         Wh_Log(L"Taskbar cleanup incomplete (generation %llu)",
                static_cast<unsigned long long>(owner.generation));
     } else {
@@ -5314,6 +5531,16 @@ void Wh_ModBeforeUninit() {
 }
 
 void Wh_ModUninit() {
+    if (g_detachFailed) {
+        HMODULE self = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_PIN,
+                               reinterpret_cast<LPCWSTR>(&__ImageBase), &self)) {
+            Wh_Log(L"Callback still registered. Keeping mod mapped until process exit.");
+        } else {
+            Wh_Log(L"Failed to retain callback code (%lu)", GetLastError());
+        }
+    }
     if (!QsPanelEscape::detail::IsShellHostProcess()) {
         LanguagePicker::Uninit();
     }
