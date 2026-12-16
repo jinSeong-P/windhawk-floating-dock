@@ -26,46 +26,46 @@ reference configurations when comparing prototypes.
 Styler preset contracts are part of these invariants. Any proposed preset or
 settings change needs a separate review before implementation.
 
-## Phase 2 — Measured low-power improvements
+## Phase 2 — Measured low-overhead improvements
 
-Before starting, establish comparable, trace-disabled idle and active baselines on
-25H2 and 26H2. Use `scripts/measure-baseline.ps1 -TraceState Disabled`. Record power
-mode, display setup, battery or wall-power state, process CPU time, memory,
-handles, threads, and response latency. Use tracing only in separate
-diagnostic runs. Exclude traced CPU samples from the energy comparison.
+Focus on **isolated per-process metrics** (`explorer.exe`, `ShellHost.exe`, and
+Windhawk CPU time deltas, handle/thread stability, memory footprint, and
+response reliability) rather than system-wide battery or wall-power energy
+measurements, which are confounded by unrelated desktop processes and display
+loads. Establish trace-disabled baselines on 25H2 and 26H2 with
+`scripts/measure-baseline.ps1 -TraceState Disabled`. Use `traceToFile` only in
+separate diagnostic runs to check skip/hit counters, and keep traced CPU samples
+separate from trace-disabled comparisons.
 
 - [ ] **Evaluate edge-trigger alternatives.** First verify which parts of the
   hidden taskbar edge receive native input on each build and layout. Only then
   prototype an input-window/first-contact wake path or a display/full-screen
-  pause. Preserve the current intervals unless results show lower energy
-  without missed reveals, delayed response, intercepted clicks or drags, or
-  game focus loss. Keep reliable reactivation on display, foreground, DPI, and
-  Explorer changes.
+  pause. Preserve the current intervals unless results show lower
+  Explorer/ShellHost CPU overhead without missed reveals, delayed response,
+  intercepted clicks or drags, or game focus loss. Keep reliable reactivation on
+  display, foreground, DPI, and Explorer changes.
 - [ ] **Make remaining updates event-led where safe.** Prefer size, display,
   visibility, and completion events for geometry and animation work. Keep
   recovery checks separate from active drag tracking, and retain a periodic
   reconciliation path wherever missed events could leave a panel or dock
   stuck.
-- [ ] **Measure optional animation and power policies.** Compare smooth
-  motion, scale effects, and Windows animation settings under battery and
-  external-power conditions. Preserve the 25H2 shared transform and verify
-  26H2 clipping completes before adopting any setting or default change.
+- [ ] **Measure optional animation and low-overhead policies.** Compare smooth
+  motion, scale effects, and Windows animation settings on Explorer/DWM overhead
+  and responsiveness. Preserve the 25H2 shared transform and verify 26H2
+  clipping completes before adopting any setting or default change.
 
-For acceptance, alternate comparison order and repeat stabilized
-10-minute idle, panel-held, and reveal/hide runs at least three times. Use
-longer battery runs for energy claims. Adopt a change only when its measured
-energy or work reduction exceeds run-to-run variation and response and
-compatibility checks pass on both builds, `mac` and `left` layouts. Keep
-current behavior on uncertain results. Static tests do not replace Windows
-shell, input, and Explorer-restart checks.
+For acceptance, alternate comparison order across repeated idle, panel-held, and
+reveal/hide runs and verify consistent per-process CPU/handle/memory improvement
+(or zero regression) alongside response and compatibility checks on both builds
+(`mac` and `left` layouts). Keep current behavior on uncertain results. Static
+tests do not replace Windows shell, input, and Explorer-restart checks.
 
 ## Phase 3 — Standalone Rust prototypes
 
 Start with **Option C, a hybrid app dock beside the native Windows taskbar**.
 Use it to test whether a separate process is useful before considering
 **Option B, a full replacement dock**. Compare release builds with
-equivalent work and measure idle power
-and memory.
+equivalent work and measure per-process idle CPU time, handles, and memory.
 
 ### Option C — Hybrid app dock (first prototype)
 
@@ -103,8 +103,9 @@ services.
   registration, click and menu behavior, focus, restoration, and failure
   recovery before treating tray support as complete. Test Korean IME and
   administrator-app paths directly.
-- [ ] Compare power only against an equivalent workload and include the new
-  process, windows, rendering, and watchdog costs.
+- [ ] Compare per-process CPU time, handle/thread counts, and memory only against
+  an equivalent workload and include the new process, windows, rendering, and
+  watchdog costs.
 
 Replace the native taskbar workflow only after every agreed
 feature has a documented pass/fail result on 25H2 and 26H2, including `mac`
