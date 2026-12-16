@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.0.15 / Motion 1.0.13 (2026-12-16)
+
+- **Phase 2 event-driven idle reduction:**
+  - **26H2 native full-edge skip (25 Hz → 0 Hz while hidden):** Helpers and
+    Motion coordinate via nonce-validated `FloatingDock.EdgeRequest.v1` /
+    `FloatingDock.NativeFullEdge.v1` properties; once Helpers confirms unclipped
+    integrated 26H2 geometry and Motion verifies an unobstructed bottom strip
+    across 5 hit-test points, Motion stops its 40 ms hidden edge timer until
+    geometry, Z-order, top-level show events (`EVENT_OBJECT_SHOW`), or mode
+    changes require fallback. 25H2 (`clickThroughTaskbar=1`) and `left` retain
+    the 40 ms path unchanged.
+  - **Display-off and inactive-desktop pause (all builds):** Motion listens to
+    `GUID_CONSOLE_DISPLAY_STATE` and `EVENT_SYSTEM_DESKTOPSWITCH` (`UOI_IO`) to
+    pause edge polling while the display is off or the desktop is inactive
+    (lock/secure desktop), recovering via a dedicated 1,000 ms guard timer.
+  - **Helpers event-driven watch separation:** Moves layout and region updates
+    onto `SizeChanged`, `FloatingDock.RevealSettled.v1`, slide, and window
+    events, relaxing steady reconciliation from 250 ms to 2,000 ms (hidden) and
+    1,000 ms (shown) while keeping the lightweight button-only probe for
+    `dragHoverShowDesktopMs` when enabled.
+- **Verification & guards:** Added `-ldwmapi` to Motion `@compilerOptions`,
+  expanded static idle-watch/teardown guards in `tests/check_presets.py`, and
+  grew portable policy tests in `tests/regression.cpp` to 232 checks.
+
 ## 1.0.14 / Motion 1.0.12 (2026-12-16)
 
 - **Low-power Phase 1 optimizations:**

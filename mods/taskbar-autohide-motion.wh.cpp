@@ -2,14 +2,14 @@
 // @id              taskbar-autohide-motion
 // @name            Taskbar Auto-Hide Motion
 // @description     Smooth slide and pop for the auto-hidden Windows 11 taskbar, invisible while hidden (OLED friendly), revealed along the whole bottom edge
-// @version         1.0.12
+// @version         1.0.13
 // @author          jinSeong-P
 // @github          https://github.com/jinSeong-P
 // @homepage        https://github.com/jinSeong-P/windhawk-floating-dock
 // @license         GPL-3.0
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lole32 -loleaut32 -lruntimeobject -lgdi32 -lcomctl32
+// @compilerOptions -lole32 -loleaut32 -lruntimeobject -lgdi32 -ldwmapi -lcomctl32
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -147,6 +147,7 @@ Windhawk taskbar mods in the official ramensoftware/windhawk-mods repository.
 #include <vector>
 
 #include <windows.h>
+#include <dwmapi.h>
 
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 
@@ -170,6 +171,43 @@ namespace numerics = winrt::Windows::Foundation::Numerics;
 
 // BEGIN PORTABLE POLICY
 namespace MotionPolicy {
+enum class EdgeMode { Poll, Native, DisplayOff, InactiveDesktop };
+
+constexpr EdgeMode ChooseEdgeMode(bool inactiveDesktop, bool displayOff,
+                                  bool nativeVerified) {
+    if (inactiveDesktop) {
+        return EdgeMode::InactiveDesktop;
+    }
+    if (displayOff) {
+        return EdgeMode::DisplayOff;
+    }
+    return nativeVerified ? EdgeMode::Native : EdgeMode::Poll;
+}
+
+constexpr bool KeepDisplayPause(bool displayOff, bool remote, bool inputKnown,
+                                bool newInput) {
+    return displayOff && !remote && inputKnown && !newInput;
+}
+
+constexpr bool CurrentGrant(std::uintptr_t request, std::uintptr_t published,
+                            std::uintptr_t reply) {
+    return request && request == published && request == reply;
+}
+
+constexpr bool NativeStrip(long left, long top, long right, long bottom,
+                           long monitorLeft, long monitorRight,
+                           long monitorBottom) {
+    return monitorRight > monitorLeft && left <= monitorLeft &&
+           right >= monitorRight && top < monitorBottom && bottom > monitorBottom;
+}
+
+constexpr bool AcceptNativeEdge(std::uintptr_t request, std::uintptr_t reply,
+                                bool hidden, bool unclipped, bool allHits,
+                                bool animating) {
+    return request && request == reply && hidden && unclipped && allHits &&
+           !animating;
+}
+
 struct PopScale {
     float x = 0.0f;
     float y = 0.0f;
@@ -297,6 +335,36 @@ constexpr int kUnhideRequestAttention = 17;
 }  // namespace ShellAbi
 
 using namespace ShellAbi;
+
+constexpr wchar_t kEdgeRequest[] = L"FloatingDock.EdgeRequest.v1";
+constexpr wchar_t kNativeFullEdge[] = L"FloatingDock.NativeFullEdge.v1";
+
+UINT EdgeChangedMessage() {
+    static const UINT message =
+        RegisterWindowMessageW(L"FloatingDock.EdgeChanged.v1");
+    return message;
+}
+
+UINT WatchChangedMessage() {
+    static const UINT message =
+        RegisterWindowMessageW(L"FloatingDock.WatchChanged.v1");
+    return message;
+}
+
+bool PlacementChanged(UINT message) {
+    switch (message) {
+        case WM_WINDOWPOSCHANGED:
+        case WM_SHOWWINDOW:
+        case WM_SIZE:
+        case WM_DPICHANGED:
+        case WM_DPICHANGED_AFTERPARENT:
+        case WM_DISPLAYCHANGE:
+        case WM_SETTINGCHANGE:
+            return true;
+        default:
+            return false;
+    }
+}
 
 constexpr wchar_t kRevealAnimatingProperty[] =
     L"FloatingDock.RevealAnimating.v1";
@@ -1960,6 +2028,56 @@ thread_local UINT_PTR g_edgePollTimer = 0;
 // Set once the unhide was requested for the current visit to the edge.
 thread_local bool g_edgeRequested = false;
 
+// Remove hooks and subclasses before draining nested UI callback frames.
+std::atomic<unsigned> g_uiCallbacks{0};
+
+struct UiCallback {
+    UiCallback() {
+        ++g_uiCallbacks;
+    }
+
+    ~UiCallback() {
+        --g_uiCallbacks;
+    }
+};
+
+using MotionPolicy::EdgeMode;
+
+struct EdgeWatch {
+    EdgeMode mode = EdgeMode::Poll;
+    UINT_PTR request = 0;
+    UINT_PTR recoveryTimer = 0;
+    HWINEVENTHOOK foreground = nullptr;
+    HWINEVENTHOOK desktop = nullptr;
+    HWINEVENTHOOK shown = nullptr;
+    HPOWERNOTIFY power = nullptr;
+    bool displayOff = false;
+    bool inactiveDesktop = false;
+    bool verifying = false;
+    DWORD lastInput = 0;
+    ULONGLONG since = 0;
+    ULONGLONG guardTicks = 0;
+    ULONGLONG rejected = 0;
+};
+
+thread_local EdgeWatch g_edgeWatch;
+
+void InvalidateEdge(HWND taskbar);
+
+bool CurrentEdgeRequest(HWND taskbar) {
+    return MotionPolicy::CurrentGrant(
+        g_edgeWatch.request,
+        reinterpret_cast<UINT_PTR>(GetPropW(taskbar, kEdgeRequest)),
+        reinterpret_cast<UINT_PTR>(GetPropW(taskbar, kNativeFullEdge)));
+}
+
+void NotifyWatch(HWND taskbar) {
+    if (const UINT message = WatchChangedMessage()) {
+        PostMessageW(GetTaskbarDispatchWindow(taskbar), message, 0, 0);
+    }
+}
+
+
 // Executable sections of taskbar.dll, where every vtable entry points.
 std::vector<std::pair<uintptr_t, uintptr_t>> g_taskbarCode;
 uintptr_t g_taskbarImageBegin = 0;
@@ -2125,6 +2243,7 @@ void ResetPrimaryTrayUi(HWND taskbar, const wchar_t* reason) {
         ResetAttention();
         g_edgeRequested = false;
         RemovePropW(taskbar, kPanelBridgeReadyProperty);
+        NotifyWatch(taskbar);
         g_primary = {};
         g_lastPrimaryHideThis = nullptr;
         g_lastPrimaryHideTrayUi = nullptr;
@@ -2147,6 +2266,7 @@ void PublishPanelBridgeReady(HWND taskbar) {
     if (!GetPropW(taskbar, kPanelBridgeReadyProperty) &&
         SetPropW(taskbar, kPanelBridgeReadyProperty,
                  reinterpret_cast<HANDLE>(1))) {
+        NotifyWatch(taskbar);
         Trace(L"panel bridge: ready on primary taskbar %p", taskbar);
     }
 }
@@ -2437,8 +2557,15 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
         CleanupWindow(hWnd, Generation(hWnd), true);
     } else if (message != WM_DESTROY && !g_unloading) {
         RecordTrayUi(pThis, L"WndProc", hWnd);
+        // Even if Helpers' final notification was swallowed, no subsequent
+        // message may leave a revoked grant in force.
+        if (hWnd == g_edgeTaskbar && g_edgeWatch.mode == EdgeMode::Native &&
+            !CurrentEdgeRequest(hWnd)) {
+            InvalidateEdge(hWnd);
+        }
         if (g_settings.revealAlongWholeEdge && !g_edgePollTimer &&
-            g_primary.wndProcThis && hWnd == g_primary.window) {
+            g_edgeWatch.mode == EdgeMode::Poll && g_primary.wndProcThis &&
+            hWnd == g_primary.window) {
             StartEdgePoll(hWnd);
         }
     }
@@ -2573,6 +2700,312 @@ void SetEdgePollInterval(UINT ms) {
     }
 }
 
+// A bounding box cannot prove the strip is usable. Check the entire row
+// against windows above the taskbar, then probe Explorer's actual hit test.
+bool UnobstructedRow(HWND taskbar, RECT const& monitor) {
+    RECT row{monitor.left, monitor.bottom - 1, monitor.right, monitor.bottom};
+    HWND above = GetTopWindow(nullptr);
+    for (int count = 0; above && count < 512; ++count) {
+        if (above == taskbar) {
+            return true;
+        }
+        if (IsWindowVisible(above) && !IsIconic(above)) {
+            RECT rect{}, overlap{};
+            if (!GetWindowRect(above, &rect)) {
+                return false;
+            }
+            if (IntersectRect(&overlap, &rect, &row)) {
+                DWORD cloaked = 0;
+                if (FAILED(DwmGetWindowAttribute(above, DWMWA_CLOAKED, &cloaked,
+                                                 sizeof(cloaked))) ||
+                    !cloaked) {
+                    return false;
+                }
+            }
+        }
+        above = GetWindow(above, GW_HWNDNEXT);
+    }
+    return false;
+}
+
+bool UnclippedStrip(HWND window, TaskbarGeometry const& geometry) {
+    const RECT& r = geometry.window;
+    const RECT& m = geometry.monitor;
+    if (!MotionPolicy::NativeStrip(r.left, r.top, r.right, r.bottom, m.left,
+                                   m.right, m.bottom) ||
+        !IsTaskbarHidden(geometry) || !IsWindowVisible(window) ||
+        !IsWindowEnabled(window) || !UnobstructedRow(window, m)) {
+        return false;
+    }
+    HRGN region = CreateRectRgn(0, 0, 0, 0);
+    if (!region) {
+        return false;
+    }
+    RECT box{};
+    const bool absent = GetWindowRgn(window, region) == ERROR &&
+                        GetWindowRgnBox(window, &box) == ERROR;
+    DeleteObject(region);
+    return absent && IsWindow(window);
+}
+
+bool VerifyNativeEdge(HWND window) {
+    const auto generation = Generation(window);
+    const auto revision = g_primary.revision;
+    const auto request = g_edgeWatch.request;
+    if (!generation || !g_edgeWatch.foreground || !CurrentEdgeRequest(window) ||
+        !g_primary.wndProcThis || !g_primary.unhideThis ||
+        g_primary.window != window || g_edgeWatch.verifying) {
+        return false;
+    }
+    const auto sample = ReadTaskbarGeometry(window);
+    if (!sample || !UnclippedStrip(window, *sample)) {
+        return false;
+    }
+
+    g_edgeWatch.verifying = true;
+    const RECT& m = sample->monitor;
+    const auto span = static_cast<LONGLONG>(m.right) - m.left - 1;
+    bool hits = true;
+    for (int step = 0; step <= 4; ++step) {
+        const LONG x = static_cast<LONG>(m.left + span * step / 4);
+        if (GetAncestor(WindowFromPoint({x, m.bottom - 1}), GA_ROOT) != window ||
+            g_unloading || Generation(window) != generation ||
+            g_edgeTaskbar != window || g_primary.revision != revision ||
+            request != g_edgeWatch.request) {
+            hits = false;
+            break;
+        }
+    }
+    if (Generation(window) != generation || g_edgeTaskbar != window) {
+        return false;
+    }
+    g_edgeWatch.verifying = false;
+    if (!hits || !CurrentEdgeRequest(window)) {
+        return false;
+    }
+    const auto after = ReadTaskbarGeometry(window);
+    if (!after || !EqualRect(&after->window, &sample->window) ||
+        !EqualRect(&after->monitor, &m)) {
+        return false;
+    }
+    return MotionPolicy::AcceptNativeEdge(
+        request, reinterpret_cast<UINT_PTR>(GetPropW(window, kNativeFullEdge)),
+        IsTaskbarHidden(*after), UnclippedStrip(window, *after), hits,
+        GetPropW(window, kHideAnimatingProperty) ||
+            GetPropW(window, kRevealAnimatingProperty));
+}
+
+const wchar_t* EdgeModeName(EdgeMode mode) {
+    switch (mode) {
+        case EdgeMode::Native: return L"native-full-edge";
+        case EdgeMode::DisplayOff: return L"display-off";
+        case EdgeMode::InactiveDesktop: return L"inactive-desktop";
+        case EdgeMode::Poll: return L"poll";
+    }
+    return L"unknown";
+}
+
+void SetEdgeMode(EdgeMode mode) {
+    auto& watch = g_edgeWatch;
+    if (mode == watch.mode) {
+        // Renewals from Helpers provide a reporting opportunity without a
+        // dedicated timer while native input owns the row.
+        if (mode == EdgeMode::Poll || !g_settings.traceToFile ||
+            GetTickCount64() - watch.since < kEdgePollMetricsWindowMs) {
+            return;
+        }
+    }
+    if (g_settings.traceToFile) {
+        const auto now = GetTickCount64();
+        Trace(L"edge mode=%s previous=%s elapsed_ms=%llu edge_timer_callbacks=%llu "
+              L"guard_ticks=%llu rejected=%llu",
+              EdgeModeName(mode), EdgeModeName(watch.mode), now - watch.since,
+              g_edgePollCallbacks, watch.guardTicks, watch.rejected);
+        watch.since = now;
+        watch.guardTicks = watch.rejected = g_edgePollCallbacks = 0;
+        g_edgePollMetricsStart = now;
+    }
+    if (watch.mode == mode) {
+        return;
+    }
+    watch.mode = mode;
+    g_edgeRequested = false;
+    g_shownTicks = 0;
+    g_lastEdgeCover.reset();
+}
+
+// A non-activating topmost window need not raise a foreground event.
+void CALLBACK NativeWindowShown(HWINEVENTHOOK hook, DWORD, HWND shown,
+                                LONG object, LONG child, DWORD, DWORD) {
+    UiCallback active;
+    if (g_unloading || hook != g_edgeWatch.shown ||
+        g_edgeWatch.mode != EdgeMode::Native || object != OBJID_WINDOW ||
+        child != CHILDID_SELF || !shown || shown == g_edgeTaskbar ||
+        GetAncestor(shown, GA_ROOT) != shown || !IsWindowVisible(shown)) {
+        return;
+    }
+    const auto sample = ReadTaskbarGeometry(g_edgeTaskbar);
+    if (!sample || !IsTaskbarHidden(*sample) ||
+        !UnobstructedRow(g_edgeTaskbar, sample->monitor)) {
+        InvalidateEdge(g_edgeTaskbar);
+    }
+}
+
+void ReconcileEdge(HWND window, bool nativeVerified = false) {
+    if (g_unloading || window != g_edgeTaskbar || !Generation(window)) {
+        return;
+    }
+    auto& watch = g_edgeWatch;
+    auto mode = MotionPolicy::ChooseEdgeMode(watch.inactiveDesktop,
+                                             watch.displayOff, nativeVerified);
+    if (mode == EdgeMode::Native && !watch.shown) {
+        watch.shown = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW,
+                                     nullptr, NativeWindowShown, 0, 0,
+                                     WINEVENT_OUTOFCONTEXT);
+        // Close the gap between the last hit test and subscription.
+        const auto sample = ReadTaskbarGeometry(window);
+        if (!watch.shown || !sample || !IsTaskbarHidden(*sample) ||
+            !UnclippedStrip(window, *sample) || !CurrentEdgeRequest(window)) {
+            mode = EdgeMode::Poll;
+        }
+    }
+    if (mode != EdgeMode::Native && watch.shown) {
+        if (UnhookWinEvent(watch.shown)) {
+            watch.shown = nullptr;
+        } else {
+            g_detachFailed = true;
+        }
+    }
+    // The recovery timer never runs edge detection. Install it before
+    // suspending so an allocation failure leaves ordinary polling available.
+    if (mode == EdgeMode::DisplayOff || mode == EdgeMode::InactiveDesktop) {
+        if (!watch.recoveryTimer) {
+            watch.recoveryTimer = SetTimer(window, NextId(), 1000, nullptr);
+            if (!watch.recoveryTimer) {
+                mode = EdgeMode::Poll;
+            }
+        }
+    }
+    if (mode != EdgeMode::Poll && g_edgePollTimer) {
+        if (!KillTimer(window, g_edgePollTimer)) {
+            return;
+        }
+        g_edgePollTimer = 0;
+        g_edgePollInterval = 0;
+    }
+    SetEdgeMode(mode);
+    if (mode == EdgeMode::Poll) {
+        if (!g_edgePollTimer) {
+            g_edgePollTimer = SetTimer(window, NextId(), kEdgePollMs, nullptr);
+            g_edgePollInterval = g_edgePollTimer ? kEdgePollMs : 0;
+        } else {
+            SetEdgePollInterval(kEdgePollMs);
+        }
+    }
+    // Keep recovery available if the normal timer couldn't be rearmed.
+    if (watch.recoveryTimer && (mode == EdgeMode::Native ||
+                                (mode == EdgeMode::Poll && g_edgePollTimer))) {
+        if (KillTimer(window, watch.recoveryTimer)) {
+            watch.recoveryTimer = 0;
+        }
+    }
+}
+
+void InvalidateEdge(HWND taskbar) {
+    if (g_unloading || taskbar != g_edgeTaskbar || !Generation(taskbar)) {
+        return;
+    }
+    RemovePropW(taskbar, kNativeFullEdge);
+    const auto request = NextId();
+    if (SetPropW(taskbar, kEdgeRequest, reinterpret_cast<HANDLE>(request))) {
+        g_edgeWatch.request = request;
+    } else {
+        RemovePropW(taskbar, kEdgeRequest);
+        g_edgeWatch.request = 0;
+    }
+    ReconcileEdge(taskbar);
+    NotifyWatch(taskbar);
+}
+
+bool InactiveDesktop() {
+    BOOL input = TRUE;
+    DWORD bytes = 0;
+    return GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()),
+                                     UOI_IO, &input, sizeof(input), &bytes) &&
+           !input;
+}
+
+void RefreshDisplayPause() {
+    auto& watch = g_edgeWatch;
+    LASTINPUTINFO input{sizeof(input), 0};
+    const bool inputKnown = GetLastInputInfo(&input);
+    watch.displayOff = MotionPolicy::KeepDisplayPause(
+        watch.displayOff, GetSystemMetrics(SM_REMOTESESSION), inputKnown,
+        input.dwTime != watch.lastInput);
+}
+
+void CheckPowerPause(HWND window) {
+    auto& watch = g_edgeWatch;
+    ++watch.guardTicks;
+    watch.inactiveDesktop = watch.desktop && InactiveDesktop();
+    RefreshDisplayPause();
+    if (!watch.inactiveDesktop && !watch.displayOff) {
+        InvalidateEdge(window);
+    } else {
+        ReconcileEdge(window);
+    }
+}
+
+void CALLBACK EdgeWinEvent(HWINEVENTHOOK hook, DWORD event, HWND, LONG, LONG,
+                           DWORD, DWORD) {
+    UiCallback active;
+    HWND window = g_edgeTaskbar;
+    auto& watch = g_edgeWatch;
+    if (!window || g_unloading || !Generation(window)) {
+        return;
+    }
+    if (hook == watch.desktop && event == EVENT_SYSTEM_DESKTOPSWITCH) {
+        watch.inactiveDesktop = InactiveDesktop();
+    } else if (hook != watch.foreground || event != EVENT_SYSTEM_FOREGROUND) {
+        return;
+    }
+    if (watch.displayOff) {
+        RefreshDisplayPause();
+    }
+    InvalidateEdge(window);
+}
+
+// Avoid uuid.lib so the mod builds with Windhawk's stock link command.
+constexpr GUID kConsoleDisplayState{0x6fe69556, 0x704a, 0x47a0,
+                                     {0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47}};
+
+void EdgePowerChange(HWND window, WPARAM event, LPARAM data) {
+    auto& watch = g_edgeWatch;
+    if (event == PBT_POWERSETTINGCHANGE && data && watch.power) {
+        // Never dereference message-supplied memory directly.
+        struct DisplaySetting {
+            GUID setting;
+            DWORD length;
+            DWORD state;
+        } value{};
+        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(data),
+                               &value, sizeof(value), nullptr) ||
+            value.setting != kConsoleDisplayState || value.length != sizeof(DWORD)) {
+            return;
+        }
+        LASTINPUTINFO input{sizeof(input), 0};
+        watch.displayOff = value.state == 0 && !GetSystemMetrics(SM_REMOTESESSION) &&
+                           GetLastInputInfo(&input);
+        watch.lastInput = input.dwTime;
+    } else if (event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND) {
+        watch.displayOff = false;
+    } else {
+        return;
+    }
+    watch.inactiveDesktop = watch.desktop && InactiveDesktop();
+    InvalidateEdge(window);
+}
+
 void EdgePollTimerProc() {
     if (g_settings.traceToFile) {
         const ULONGLONG now = GetTickCount64();
@@ -2582,9 +3015,11 @@ void EdgePollTimerProc() {
         ++g_edgePollCallbacks;
         const ULONGLONG elapsed = now - g_edgePollMetricsStart;
         if (elapsed >= kEdgePollMetricsWindowMs) {
-            Trace(L"metrics window_ms=%llu edge_timer_callbacks=%llu",
-                  static_cast<unsigned long long>(elapsed),
-                  static_cast<unsigned long long>(g_edgePollCallbacks));
+            Trace(L"metrics window_ms=%llu edge_timer_callbacks=%llu "
+                  L"interval_ms=%u native_rejected=%llu",
+                  elapsed, g_edgePollCallbacks, g_edgePollInterval,
+                  g_edgeWatch.rejected);
+            g_edgeWatch.rejected = 0;
             g_edgePollCallbacks = 0;
             g_edgePollMetricsStart = now;
         }
@@ -2600,7 +3035,8 @@ void EdgePollTimerProc() {
     if (!sample || !IsTaskbarHidden(*sample)) {
         g_lastEdgeCover.reset();
         g_edgeRequested = false;
-        if (++g_shownTicks >= kShownTicksBeforeIdle) {
+        g_shownTicks = std::min(g_shownTicks + 1, kShownTicksBeforeIdle);
+        if (g_shownTicks >= kShownTicksBeforeIdle) {
             SetEdgePollInterval(kIdlePollMs);
         }
         return;
@@ -2634,6 +3070,7 @@ void EdgePollTimerProc() {
     const auto cover = EdgeCoverAt(under, taskbar, monitor);
     auto stillCurrent = [&] {
         return !g_unloading && g_edgeTaskbar == taskbar &&
+               g_edgeWatch.mode == EdgeMode::Poll && g_edgePollTimer &&
                generation == Generation(taskbar) && g_primary.window == taskbar &&
                g_primary.thread == GetCurrentThreadId() &&
                g_primary.revision == revision;
@@ -2679,29 +3116,55 @@ void StartEdgePoll(HWND taskbar) {
     if (g_edgeTaskbar && g_edgeTaskbar != taskbar) {
         StopEdgePoll();
     }
-    g_edgeTaskbar = taskbar;
-    if (!g_primary.wndProcThis) {
-        // After a reload nothing has reached TrayUI::WndProc yet; a no-op
-        // message gets it the TrayUI pointer right away.
-        SendMessageW(taskbar, WM_NULL, 0, 0);
+    if (!g_edgeTaskbar) {
+        g_edgeTaskbar = taskbar;
+        g_edgeWatch = {};
+        g_edgeWatch.since = GetTickCount64();
+        g_edgePollCallbacks = 0;
+        g_edgePollMetricsStart = g_edgeWatch.since;
+        g_edgeWatch.foreground = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
+            EdgeWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
+        g_edgeWatch.desktop = SetWinEventHook(
+            EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, nullptr,
+            EdgeWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
+        g_edgeWatch.inactiveDesktop = g_edgeWatch.desktop && InactiveDesktop();
+        g_edgeWatch.power = RegisterPowerSettingNotification(
+            taskbar, &kConsoleDisplayState, DEVICE_NOTIFY_WINDOW_HANDLE);
+        InvalidateEdge(taskbar);
+    } else if (!g_edgePollTimer && g_edgeWatch.mode == EdgeMode::Poll) {
+        ReconcileEdge(taskbar);
     }
-    if (!g_edgePollTimer) {
-        g_edgeRequested = false;
-        g_shownTicks = 0;
-        g_edgePollInterval = kEdgePollMs;
-        if (Generation(taskbar) && !g_unloading && g_edgeTaskbar == taskbar) {
-            g_edgePollTimer = SetTimer(taskbar, NextId(), kEdgePollMs, nullptr);
-        }
+    if (!g_primary.wndProcThis && Generation(taskbar) && !g_unloading) {
+        SendMessageW(taskbar, WM_NULL, 0, 0);
     }
 }
 
 void StopEdgePoll() {
+    HWND window = g_edgeTaskbar;
+    if (!window) {
+        return;
+    }
+    RemovePropW(window, kEdgeRequest);
+    RemovePropW(window, kNativeFullEdge);
+    auto watch = std::exchange(g_edgeWatch, EdgeWatch{});
+    g_edgeTaskbar = nullptr;
+    if (watch.recoveryTimer) {
+        KillTimer(window, watch.recoveryTimer);
+    }
+    if (watch.power && !UnregisterPowerSettingNotification(watch.power)) {
+        Wh_Log(L"edge power notification cleanup failed (%lu)", GetLastError());
+    }
+    for (auto hook : {watch.shown, watch.desktop, watch.foreground}) {
+        if (hook && !UnhookWinEvent(hook)) {
+            g_detachFailed = true;
+        }
+    }
     g_lastEdgeCover.reset();
     if (g_edgePollTimer) {
-        KillTimer(g_edgeTaskbar, g_edgePollTimer);
+        KillTimer(window, g_edgePollTimer);
         g_edgePollTimer = 0;
     }
-    g_edgeTaskbar = nullptr;
     g_edgeRequested = false;
     g_edgePollInterval = 0;
 }
@@ -2726,6 +3189,7 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
                 CancelPendingPanelResume(L"new native reveal");
             }
             StartEdgePoll(hWnd);
+            InvalidateEdge(hWnd);
             // Fast from the start of a hide, idle once shown.
             g_shownTicks = 0;
             SetEdgePollInterval(show ? kIdlePollMs : kEdgePollMs);
@@ -3063,20 +3527,6 @@ UINT_PTR WINAPI SetTimer_Hook(HWND hWnd,
 // UI-thread helpers.
 // -----------------------------------------------------------------------------
 
-// Nested message pumps can run cleanup before an outer UI callback returns.
-// Stop new entries by removing subclasses and hooks, then drain those outer frames.
-std::atomic<unsigned> g_uiCallbacks{0};
-
-struct UiCallback {
-    UiCallback() {
-        ++g_uiCallbacks;
-    }
-
-    ~UiCallback() {
-        --g_uiCallbacks;
-    }
-};
-
 void ApplyInitialStateOnUiThread(HWND window);
 
 // Dispatch is serialized: initialization, retry worker, then unload after
@@ -3282,7 +3732,39 @@ LRESULT CALLBACK MotionSubclass(HWND window,
                    wParam == generation) {
             CleanupWindow(window, generation, false);
             return 1;
+        } else if (window == g_edgeTaskbar && !g_unloading && message &&
+                   message == EdgeChangedMessage()) {
+            if (!CurrentEdgeRequest(window)) {
+                if (g_edgeWatch.mode == EdgeMode::Native) {
+                    InvalidateEdge(window);
+                }
+            } else if (!g_edgeWatch.verifying && !g_edgeWatch.inactiveDesktop &&
+                       !g_edgeWatch.displayOff) {
+                const auto request = g_edgeWatch.request;
+                const bool verified = VerifyNativeEdge(window);
+                if (generation == Generation(window) && window == g_edgeTaskbar &&
+                    request == g_edgeWatch.request && !g_unloading) {
+                    if (!verified) {
+                        ++g_edgeWatch.rejected;
+                    }
+                    ReconcileEdge(window, verified);
+                }
+            }
+            return 0;
+        } else if (window == g_edgeTaskbar && !g_unloading &&
+                   (message == WM_WINDOWPOSCHANGING || PlacementChanged(message))) {
+            if (message == WM_DISPLAYCHANGE) {
+                g_edgeWatch.displayOff = false;
+            }
+            InvalidateEdge(window);
+        } else if (window == g_edgeTaskbar && !g_unloading &&
+                   message == WM_POWERBROADCAST) {
+            EdgePowerChange(window, wParam, lParam);
         } else if (message == WM_TIMER && wParam && !lParam && !g_unloading) {
+            if (window == g_edgeTaskbar && wParam == g_edgeWatch.recoveryTimer) {
+                CheckPowerPause(window);
+                return 0;
+            }
             if (window == g_edgeTaskbar && wParam == g_edgePollTimer) {
                 EdgePollTimerProc();
                 return 0;

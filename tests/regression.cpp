@@ -339,6 +339,86 @@ void TestPanelValidation() {
     Check(!CanValidatePanel(quick, true, false, false, 1, 5000), "delayed timer");
 }
 
+void TestIdleWatch() {
+    using namespace DockPolicy;
+    Check(WatchInterval(ChooseWatch(true, false, false, false)) == 2000, "hidden recovery");
+    Check(WatchInterval(ChooseWatch(false, false, false, false)) == 1000, "shown recovery");
+    for (bool hidden : {false, true}) {
+        Check(WatchInterval(ChooseWatch(hidden, true, true, false)) == 100,
+              "animation outranks recovery");
+        Check(WatchInterval(ChooseWatch(hidden, false, true, false)) == 250,
+              "missing parts or restore pending");
+    }
+
+    Check(ChooseWatch(true, false, false, true) == WatchMode::Hidden,
+          "hidden clip recovery waits for a visible sample");
+    Check(ChooseWatch(false, false, false, true) == WatchMode::Recovery,
+          "show resumes the two-sample recovery");
+    Check(ChooseWatch(true, false, true, true) == WatchMode::Recovery,
+          "pending restore remains urgent even while hidden");
+    Check(WatchTimer(2000, true) == 0, "hidden recovery shares button ticks");
+    Check(WatchTimer(1000, true) == 0, "shown recovery shares button ticks");
+    Check(WatchTimer(250, true) == 0, "no duplicate recovery timer");
+    Check(WatchTimer(100, true) == 100, "independent transition timer");
+    Check(WatchTimer(2000, false) == 2000, "drag disabled means no button probe");
+    Check(WatchTimer(1000, false) == 1000, "shown without drag");
+    Check(DragZone(true, true, false), "hidden bottom right corner stays active");
+    Check(!DragZone(false, true, true), "hidden button unavailable");
+    Check(DragZone(false, false, true), "shown Show Desktop button");
+    Check(!DragZone(false, false, false), "press outside");
+    Check(CanOfferNativeEdge(true, true, true, true, true, false, true, true),
+          "hidden integrated preset can offer the native strip");
+    Check(!CanOfferNativeEdge(false, true, true, true, true, false, true, true),
+          "left layout never grants");
+    Check(!CanOfferNativeEdge(true, false, true, true, true, false, true, true),
+          "separate tray never grants");
+    Check(!CanOfferNativeEdge(true, true, false, true, true, false, true, true),
+          "missing preset marker");
+    Check(!CanOfferNativeEdge(true, true, true, false, true, false, true, true),
+          "wrong frame alignment");
+    Check(!CanOfferNativeEdge(true, true, true, true, false, false, true, true),
+          "shown cannot grant");
+    Check(!CanOfferNativeEdge(true, true, true, true, true, true, true, true),
+          "animation invalidates");
+    Check(!CanOfferNativeEdge(true, true, true, true, true, false, false, true),
+          "unresolved ownership");
+    Check(!CanOfferNativeEdge(true, true, true, true, true, false, true, false),
+          "clipped or failed region read");
+}
+
+void TestEdgePause() {
+    using namespace MotionPolicy;
+    Check(CurrentGrant(7, 7, 7), "matching live properties");
+    Check(!CurrentGrant(7, 8, 7), "request replaced while paused");
+    Check(!CurrentGrant(7, 7, 0), "lost revoke message");
+    Check(!CurrentGrant(8, 7, 7), "old generation");
+    Check(!CurrentGrant(0, 0, 0), "missing properties");
+    Check(KeepDisplayPause(true, false, true, false), "confirmed off and idle");
+    Check(!KeepDisplayPause(true, true, true, false), "remote user");
+    Check(!KeepDisplayPause(true, false, false, false), "input query unavailable");
+    Check(!KeepDisplayPause(true, false, true, true), "missed wake followed by input");
+    Check(!KeepDisplayPause(false, false, true, false), "display already awake");
+    Check(NativeStrip(0, 1438, 2560, 1510, 0, 2560, 1440), "hidden two-pixel strip");
+    Check(NativeStrip(-1920, -1, 0, 71, -1920, 0, 0), "negative monitor");
+    Check(!NativeStrip(1, 1438, 2560, 1510, 0, 2560, 1440), "left gap");
+    Check(!NativeStrip(0, 1438, 2559, 1510, 0, 2560, 1440), "right gap");
+    Check(!NativeStrip(0, 1440, 2560, 1512, 0, 2560, 1440), "below screen");
+    Check(!NativeStrip(0, 1368, 2560, 1440, 0, 2560, 1440), "shown window");
+    Check(AcceptNativeEdge(42, 42, true, true, true, false), "verified edge");
+    Check(!AcceptNativeEdge(0, 0, true, true, true, false), "no bridge");
+    Check(!AcceptNativeEdge(42, 0, true, true, true, false), "Helpers unloaded");
+    Check(!AcceptNativeEdge(42, 41, true, true, true, false), "stale reply");
+    Check(!AcceptNativeEdge(42, 42, false, true, true, false), "shown after dispatch");
+    Check(!AcceptNativeEdge(42, 42, true, false, true, false), "external clip");
+    Check(!AcceptNativeEdge(42, 42, true, true, false, false), "ERROR alone insufficient");
+    Check(!AcceptNativeEdge(42, 42, true, true, true, true), "nested slide");
+    Check(ChooseEdgeMode(false, false, false) == EdgeMode::Poll, "wake fallback");
+    Check(ChooseEdgeMode(false, false, true) == EdgeMode::Native, "native idle");
+    Check(ChooseEdgeMode(false, true, true) == EdgeMode::DisplayOff, "display off");
+    Check(ChooseEdgeMode(true, false, false) == EdgeMode::InactiveDesktop, "lock");
+    Check(ChooseEdgeMode(true, true, false) == EdgeMode::InactiveDesktop, "lock and off");
+}
+
 void TestEdgeCover() {
     using namespace MotionPolicy;
     Check(ClassifyCover(true, true, true, true, true, true) == EdgeCover::Shell,
@@ -397,6 +477,8 @@ int main() {
     TestRegionOwnership();
     TestRegionCache();
     TestPanelValidation();
+    TestIdleWatch();
+    TestEdgePause();
     TestEdgeCover();
     TestPartShiftPolicy();
     TestIntegratedLayout();

@@ -101,6 +101,101 @@ def check_safety(helpers, motion):
         raise ValueError("Do not retain a nested native receiver across the hide message pump")
 
 
+def check_idle_watch(helpers, motion):
+    for key in ("EdgeRequest", "NativeFullEdge", "EdgeChanged", "WatchChanged"):
+        name = f'L"FloatingDock.{key}.v1"'
+        if any(source.count(name) != 1 for source in (helpers, motion)):
+            raise ValueError(f"Helpers and Motion must agree on {name}")
+
+    for source in (helpers, motion):
+        if not re.search(r"^// @compilerOptions .* -ldwmapi\b", source, re.MULTILINE):
+            raise ValueError("Windhawk metadata must link the DWM APIs used by each mod")
+        changes = function_body(source, "bool PlacementChanged(")
+        for event in ("WM_WINDOWPOSCHANGED", "WM_SHOWWINDOW", "WM_DPICHANGED",
+                      "WM_DPICHANGED_AFTERPARENT", "WM_DISPLAYCHANGE"):
+            if event not in changes:
+                raise ValueError(f"Missing placement wake for {event}")
+
+    eligible = function_body(helpers, "bool NativeEdgeEligible(")
+    require_order(eligible, "groupedDock", "nestedTray", "HorizontalAlignment()",
+                  "HasIntegratedPresetMarker(", "restorePending", "state.external",
+                  "state.applied", "state.hadOriginal", "ReadWindowRegion(",
+                  "DeleteObject(", "CanOfferNativeEdge(", "IsTaskbarHiddenOnScreen(")
+    publish = function_body(helpers, "void RefreshNativeEdge(")
+    require_order(publish, "GetPropW(taskbar, kEdgeRequest)", "NativeEdgeEligible(",
+                  "CurrentOwner().generation", "parts != g_partsGeneration",
+                  "request != GetPropW(", "SetPropW(taskbar, kNativeFullEdge",
+                  "PostMessageW(", "RevokeNativeEdge(")
+    require_order(function_body(helpers, "void RevokeNativeEdge("),
+                  "RemovePropW(taskbar, kNativeFullEdge)", "SendNotifyMessageW(")
+    require_order(function_body(helpers, "void ForgetParts() {"),
+                  "RevokeNativeEdge(", "++g_partsGeneration")
+    require_order(function_body(helpers, "void ReconcileWatch() try {"),
+                  "GetTaskbarDispatchWindow(", "SystemTray.dll", "kPanelReady",
+                  "RequestTrayHooks()", "HideCornerTargets()", "RestoreIntegratedWindowRegion()",
+                  "EnsureParts()", "RefreshNativeEdge(", "UpdateGroupedLayout(",
+                  "RefreshTaskbarPlacement(", "ScheduleWatch(")
+    require_order(function_body(helpers, "void PollDragHoverDesktop("),
+                  "VK_LBUTTON", "VK_RBUTTON", "inCorner", "IsTaskbarHiddenOnScreen(",
+                  "DragZone(", "pressedOutside", "kDragHoverPollMs", "kTrayCommandToggleDesktop")
+    dispatch = function_body(helpers, "LRESULT CALLBACK DispatchSubclass(HWND window,")
+    require_order(dispatch, "WM_NCDESTROY", "CleanupOnUiThread(", "WatchChangedMessage()",
+                  "wp == generation", "PlacementChanged(", "RevealSettledMessage()",
+                  "g_watch.dragProbe", "PollDragHoverDesktop(", "g_watch.nextCheck",
+                  "ReconcileWatch()", "g_watch.timer", "g_dragHoverTimer")
+    require_order(function_body(helpers, "void WINAPI CleanupOnUiThread(PVOID) {"),
+                  "RevokeNativeEdge(", "StopUiTimer(g_watch.timer)",
+                  "StopUiTimer(g_watch.dragProbe)", "g_watch = {}", "ResetDragHoverDesktop()",
+                  "RemoveWindowSubclass(")
+    require_order(function_body(helpers, "void Wh_ModBeforeUninit()"),
+                  "g_unloading.store(true", "RevokeNativeEdge(", "CleanupMessage()")
+
+    require_order(function_body(motion, "bool UnclippedStrip("), "NativeStrip(",
+                  "UnobstructedRow(", "GetWindowRgn(", "GetWindowRgnBox(", "DeleteObject(")
+    require_order(function_body(motion, "bool VerifyNativeEdge("),
+                  "CurrentEdgeRequest(", "UnclippedStrip(", "WindowFromPoint(",
+                  "Generation(window) != generation", "g_primary.revision != revision",
+                  "CurrentEdgeRequest(", "ReadTaskbarGeometry(", "AcceptNativeEdge(",
+                  "UnclippedStrip(")
+    require_order(function_body(motion, "LRESULT WINAPI TrayUI_WndProc_Hook("),
+                  "WM_NCDESTROY", "CleanupWindow(", "EdgeMode::Native",
+                  "!CurrentEdgeRequest(", "InvalidateEdge(", "EdgeMode::Poll", "StartEdgePoll(")
+    require_order(function_body(motion, "void StartEdgePoll(HWND taskbar) {"),
+                  "revealAlongWholeEdge", "EVENT_SYSTEM_FOREGROUND",
+                  "EVENT_SYSTEM_DESKTOPSWITCH", "RegisterPowerSettingNotification(")
+    require_order(function_body(motion, "void StopEdgePoll() {"),
+                  "RemovePropW(window, kEdgeRequest)", "RemovePropW(window, kNativeFullEdge)",
+                  "KillTimer(window, watch.recoveryTimer)", "UnregisterPowerSettingNotification(",
+                  "watch.shown, watch.desktop, watch.foreground", "UnhookWinEvent(",
+                  "g_detachFailed = true", "KillTimer(window, g_edgePollTimer)")
+    require_order(function_body(motion, "void CleanupWindow(HWND window, UINT_PTR generation, bool destroying) {"),
+                  "g_generations[window] = 0", "StopEdgePoll()")
+    require_order(function_body(motion, "void Wh_ModBeforeUninit()"),
+                  "g_unloading.store(true", "CleanupTrackedWindows()", "g_uiCallbacks.load()")
+    require_order(function_body(motion, "void InvalidateEdge(HWND taskbar) {"),
+                  "RemovePropW(taskbar, kNativeFullEdge)", "NextId()", "SetPropW(",
+                  "ReconcileEdge(", "NotifyWatch(")
+    require_order(function_body(motion, "void ReconcileEdge("),
+                  "ChooseEdgeMode(", "SetWinEventHook(EVENT_OBJECT_SHOW", "UnclippedStrip(",
+                  "UnhookWinEvent(watch.shown)", "watch.recoveryTimer = SetTimer(",
+                  "KillTimer(window, g_edgePollTimer)", "SetEdgeMode(mode)",
+                  "g_edgePollTimer = SetTimer(", "KillTimer(window, watch.recoveryTimer)")
+    require_order(function_body(motion, "void CALLBACK NativeWindowShown("),
+                  "UiCallback active", "g_unloading", "EdgeMode::Native", "OBJID_WINDOW",
+                  "UnobstructedRow(", "InvalidateEdge(")
+    require_order(function_body(motion, "void EdgePowerChange("),
+                  "ReadProcessMemory(", "value.setting != kConsoleDisplayState",
+                  "value.length != sizeof(DWORD)", "SM_REMOTESESSION",
+                  "PBT_APMRESUMEAUTOMATIC", "InvalidateEdge(")
+    require_order(function_body(motion, "void CheckPowerPause("),
+                  "InactiveDesktop()", "RefreshDisplayPause()", "InvalidateEdge(")
+    subclass = function_body(motion, "LRESULT CALLBACK MotionSubclass(HWND window,")
+    require_order(subclass, "WM_NCDESTROY", "CleanupWindow(", "EdgeChangedMessage()",
+                  "VerifyNativeEdge(", "ReconcileEdge(", "WM_WINDOWPOSCHANGING",
+                  "WM_POWERBROADCAST", "g_edgeWatch.recoveryTimer", "CheckPowerPause(",
+                  "g_edgePollTimer", "EdgePollTimerProc()")
+
+
 def check_presets():
     source = HELPERS.read_text(encoding="utf-8")
     if not re.search(r"^- groupedDock: true$", source, re.MULTILINE):
@@ -189,7 +284,8 @@ def check_presets():
 
     motion = (ROOT / "mods" / "taskbar-autohide-motion.wh.cpp").read_text(encoding="utf-8")
     check_safety(source, motion)
-    print("PASS: 4 presets, hook, WinRT, region, panel, TrayUI and teardown guards", flush=True)
+    check_idle_watch(source, motion)
+    print("PASS: 4 presets, hook, WinRT, region, panel, TrayUI, idle watch and teardown guards", flush=True)
 
 
 if __name__ == "__main__":

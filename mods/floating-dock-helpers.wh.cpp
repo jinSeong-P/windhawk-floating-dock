@@ -2,7 +2,7 @@
 // @id              floating-dock-helpers
 // @name            Floating Dock Helpers
 // @description     macOS-style layout for a floating Windows 11 taskbar (tray next to the centered dock), hot corners for Start and Show desktop, Quick Settings that follows the tray
-// @version         1.0.14
+// @version         1.0.15
 // @author          jinSeong-P
 // @github          https://github.com/jinSeong-P
 // @homepage        https://github.com/jinSeong-P/windhawk-floating-dock
@@ -463,6 +463,48 @@ using winrt::Windows::UI::Xaml::Media::VisualTreeHelper;
 
 // BEGIN PORTABLE POLICY
 namespace DockPolicy {
+
+constexpr bool CanOfferNativeEdge(bool grouped, bool nested, bool marked,
+                                  bool leftAligned, bool hidden, bool animating,
+                                  bool cleanOwnership, bool unclipped) {
+    return grouped && nested && marked && leftAligned && hidden &&
+           !animating && cleanOwnership && unclipped;
+}
+
+enum class WatchMode { Transition, Recovery, Shown, Hidden };
+
+constexpr WatchMode ChooseWatch(bool hidden, bool animating, bool recovering,
+                                bool needsVisibleSample) {
+    if (animating) {
+        return WatchMode::Transition;
+    }
+    // A bad clip sample can only recover on a shown taskbar. Keep the
+    // recovery state intact without repeatedly measuring a hidden window.
+    if (recovering || (!hidden && needsVisibleSample)) {
+        return WatchMode::Recovery;
+    }
+    return hidden ? WatchMode::Hidden : WatchMode::Shown;
+}
+
+constexpr unsigned WatchInterval(WatchMode mode) {
+    switch (mode) {
+        case WatchMode::Transition: return 100;
+        case WatchMode::Hidden: return 2000;
+        case WatchMode::Shown: return 1000;
+        case WatchMode::Recovery: return 250;
+    }
+    return 250;
+}
+
+constexpr unsigned kButtonProbeMs = 250;
+
+constexpr unsigned WatchTimer(unsigned interval, bool buttonProbe) {
+    return buttonProbe && interval >= kButtonProbeMs ? 0 : interval;
+}
+
+constexpr bool DragZone(bool inCorner, bool hidden, bool inDesktopButton) {
+    return inCorner || (!hidden && inDesktopButton);
+}
 
 enum class PanelKind {
     None,
@@ -1765,6 +1807,47 @@ bool g_hiding = false;
 constexpr wchar_t kRevealAnimating[] = L"FloatingDock.RevealAnimating.v1";
 constexpr wchar_t kHideAnimating[] = L"FloatingDock.HideAnimating.v1";
 
+constexpr wchar_t kEdgeRequest[] = L"FloatingDock.EdgeRequest.v1";
+constexpr wchar_t kNativeFullEdge[] = L"FloatingDock.NativeFullEdge.v1";
+
+UINT EdgeChangedMessage() {
+    static const UINT message =
+        RegisterWindowMessageW(L"FloatingDock.EdgeChanged.v1");
+    return message;
+}
+
+UINT WatchChangedMessage() {
+    static const UINT message =
+        RegisterWindowMessageW(L"FloatingDock.WatchChanged.v1");
+    return message;
+}
+
+bool PlacementChanged(UINT message) {
+    switch (message) {
+        case WM_WINDOWPOSCHANGED:
+        case WM_SHOWWINDOW:
+        case WM_SIZE:
+        case WM_DPICHANGED:
+        case WM_DPICHANGED_AFTERPARENT:
+        case WM_DISPLAYCHANGE:
+        case WM_SETTINGCHANGE:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void QueueWatch();
+
+void RevokeNativeEdge(HWND taskbar) {
+    if (taskbar && RemovePropW(taskbar, kNativeFullEdge)) {
+        const auto message = EdgeChangedMessage();
+        if (message && !SendNotifyMessageW(taskbar, message, 0, 0)) {
+            PostMessageW(taskbar, message, 0, 0);
+        }
+    }
+}
+
 bool DeferTaskbarClip(HWND taskbar) {
     if (!taskbar || taskbar != g_taskbar || g_cleaning || g_unloading.load()) {
         return true;
@@ -1791,6 +1874,7 @@ bool InRoot(FrameworkElement const& part, FrameworkElement const& root) {
 }
 
 void ForgetParts() {
+    RevokeNativeEdge(g_taskbar);
     ++g_partsGeneration;
     DockFlyout::Clear();
     LanguagePicker::Clear();
@@ -1955,7 +2039,8 @@ bool FindParts(HWND taskbar) {
         g_parts.showDesktop = winrt::make_weak(showDesktop);
     }
 
-    if (g_settings.groupedDock) {
+    if (g_settings.groupedDock || g_settings.cornerTargets ||
+        g_panelCoordinatorStarted) {
         auto onSizeChanged = [generation = g_partsGeneration](
                                  auto const&, auto const&) noexcept {
             UiCallback active;
@@ -1963,6 +2048,8 @@ bool FindParts(HWND taskbar) {
                 generation != g_partsGeneration) {
                 return;
             }
+            RevokeNativeEdge(g_taskbar);
+            QueueWatch();
             try {
                 UpdateGroupedLayout(false);
                 if (generation == g_partsGeneration) {
@@ -4567,8 +4654,138 @@ void StopFlyoutPlacement() {
 // the taskbar moves without sliding. While hidden it does nothing.
 // -----------------------------------------------------------------------------
 
-constexpr UINT kPollMs = 250;
-UINT_PTR g_pollTimer = 0;
+using DockPolicy::WatchMode;
+
+struct TaskbarWatch {
+    WatchMode mode = WatchMode::Recovery;
+    UINT_PTR timer = 0;
+    UINT_PTR dragProbe = 0;
+    UINT timerMs = 0;
+    ULONGLONG nextCheck = 0;
+    ULONGLONG nextOffer = 0;
+    ULONGLONG checks = 0;
+    ULONGLONG probes = 0;
+    ULONGLONG events = 0;
+    ULONGLONG offers = 0;
+    bool queued = false;
+    bool running = false;
+};
+
+TaskbarWatch g_watch;
+
+void QueueWatch() {
+    const auto owner = CurrentOwner();
+    if (!owner.dispatch || owner.thread != GetCurrentThreadId() || g_cleaning ||
+        g_unloading || g_watch.queued) {
+        return;
+    }
+    const UINT message = WatchChangedMessage();
+    g_watch.queued = message &&
+        PostMessageW(owner.dispatch, message, owner.generation, 0);
+    if (!g_watch.queued) {
+        g_watch.nextCheck = 0;
+    }
+}
+
+const wchar_t* WatchModeName(WatchMode mode) {
+    switch (mode) {
+        case WatchMode::Transition: return L"transition";
+        case WatchMode::Recovery: return L"recovery";
+        case WatchMode::Shown: return L"shown";
+        case WatchMode::Hidden: return L"hidden";
+    }
+    return L"unknown";
+}
+
+bool ScheduleWatch(WatchMode mode) {
+    // Piggyback slow reconciliation on the button probe when it is enabled.
+    // The separate 100 ms dwell timer never runs layout or discovery.
+    const UINT interval = DockPolicy::WatchInterval(mode);
+    const UINT timerMs = DockPolicy::WatchTimer(interval, !!g_watch.dragProbe);
+    if (timerMs != g_watch.timerMs) {
+        const auto timer = timerMs ? StartUiTimer(timerMs) : 0;
+        if (timerMs && !timer) {
+            return false;  // Retain the last working recovery path.
+        }
+        StopUiTimer(g_watch.timer);
+        g_watch.timer = timer;
+        g_watch.timerMs = timerMs;
+    }
+    if (g_settings.traceToFile && (mode != g_watch.mode || !g_watch.nextCheck)) {
+        Trace(L"watch mode=%s recovery_ms=%u timer_ms=%u button_probe_ms=%u",
+              WatchModeName(mode), interval, timerMs,
+              g_watch.dragProbe ? DockPolicy::kButtonProbeMs : 0);
+    }
+    g_watch.mode = mode;
+    g_watch.nextCheck = GetTickCount64() + interval;
+    return g_watch.timer || g_watch.dragProbe;
+}
+
+bool TaskbarAnimating(HWND taskbar) {
+    return g_hiding || GetPropW(taskbar, kHideAnimating) ||
+           GetPropW(taskbar, kRevealAnimating);
+}
+
+bool NativeEdgeEligible(HWND taskbar) {
+    if (!g_settings.groupedDock || !g_parts.nestedTray ||
+        !IsWindowVisible(taskbar) || !IsWindowEnabled(taskbar) ||
+        TaskbarAnimating(taskbar)) {
+        return false;
+    }
+    auto frame = g_parts.dock.get();
+    auto background = g_parts.dockBackground.get();
+    if (!frame || !background) {
+        return false;
+    }
+    const bool left = frame.HorizontalAlignment() ==
+                      winrt::Windows::UI::Xaml::HorizontalAlignment::Left;
+    const bool marked = HasIntegratedPresetMarker(background);
+    const auto& state = g_taskbarWindowRegion;
+    const bool clean = !g_regionBusy && !state.restorePending && !state.external &&
+                       !state.applied && !state.hadOriginal &&
+                       (!state.window || state.window == taskbar);
+    const auto current = ReadWindowRegion(taskbar);
+    if (current && *current) {
+        DeleteObject(*current);
+    }
+    // Motion additionally verifies full width, Z order and native hit tests.
+    return DockPolicy::CanOfferNativeEdge(
+        g_settings.groupedDock, g_parts.nestedTray, marked, left,
+        IsTaskbarHiddenOnScreen(taskbar), TaskbarAnimating(taskbar), clean,
+        current && !*current);
+}
+
+void RefreshNativeEdge(const UiOwner& owner) {
+    HWND taskbar = owner.taskbar;
+    const auto request = GetPropW(taskbar, kEdgeRequest);
+    const auto parts = g_partsGeneration;
+    if (!request || !NativeEdgeEligible(taskbar)) {
+        RevokeNativeEdge(taskbar);
+        return;
+    }
+    // XAML properties can pump cleanup or a replacement layout.
+    if (g_unloading || g_cleaning || CurrentOwner().generation != owner.generation ||
+        parts != g_partsGeneration || request != GetPropW(taskbar, kEdgeRequest) ||
+        owner.dispatch != GetTaskbarDispatchWindow(taskbar)) {
+        if (CurrentOwner().generation == owner.generation) {
+            RevokeNativeEdge(taskbar);
+        }
+        return;
+    }
+    const auto now = GetTickCount64();
+    if (GetPropW(taskbar, kNativeFullEdge) == request && now < g_watch.nextOffer) {
+        return;
+    }
+    const auto message = EdgeChangedMessage();
+    if (!message || !SetPropW(taskbar, kNativeFullEdge, request) ||
+        !PostMessageW(taskbar, message, 0, 0)) {
+        RevokeNativeEdge(taskbar);
+        return;
+    }
+    g_watch.nextOffer = now + 1000;
+    ++g_watch.offers;
+}
+
 UINT_PTR g_dragHoverTimer = 0;
 
 struct DragHoverDesktopState {
@@ -4637,7 +4854,8 @@ void PollDragHoverDesktop(HWND taskbar) {
     const bool inCorner = PtInRect(&cornerRect, cursor) != FALSE;
 
     bool inDesktopButton = false;
-    if (!inCorner && !IsTaskbarHiddenOnScreen(taskbar) && g_snapshot &&
+    const bool hidden = !inCorner && IsTaskbarHiddenOnScreen(taskbar);
+    if (!inCorner && !hidden && g_snapshot &&
         g_snapshot->generation == g_partsGeneration && g_snapshot->desktop) {
         const auto& geo = g_snapshot->geometry;
         const auto& desk = *g_snapshot->desktop;
@@ -4658,7 +4876,7 @@ void PollDragHoverDesktop(HWND taskbar) {
         inDesktopButton = PtInRect(&btnRect, cursor) != FALSE;
     }
 
-    const bool inZone = inCorner || inDesktopButton;
+    const bool inZone = DockPolicy::DragZone(inCorner, hidden, inDesktopButton);
     if (!inZone) {
         g_dragHover.pressedOutside = true;
         g_dragHover.enterTick = 0;
@@ -4732,11 +4950,23 @@ void RefreshTaskbarPlacement(HWND taskbar, bool syncCorners) {
     }
 }
 
-void CALLBACK PollTimerProc(HWND, UINT, UINT_PTR, DWORD) try {
-    HWND taskbar = g_taskbar;
-    if (g_unloading.load() || g_cleaning) {
+void ReconcileWatch() try {
+    const auto owner = CurrentOwner();
+    HWND taskbar = owner.taskbar;
+    if (g_unloading || g_cleaning || g_watch.running || !taskbar ||
+        owner.thread != GetCurrentThreadId()) {
         return;
     }
+    g_watch.running = true;
+    struct EndWatch {
+        UINT_PTR generation;
+        ~EndWatch() {
+            if (CurrentOwner().generation == generation) {
+                g_watch.running = false;
+            }
+        }
+    } end{owner.generation};
+    ++g_watch.checks;
     if (!IsPrimaryTaskbar(taskbar) ||
         !LocalWindow(taskbar, GetWindowThreadProcessId(taskbar, nullptr)) ||
         GetTaskbarDispatchWindow(taskbar) != CurrentOwner().dispatch) {
@@ -4750,7 +4980,10 @@ void CALLBACK PollTimerProc(HWND, UINT, UINT_PTR, DWORD) try {
         GetModuleHandleW(L"SystemTray.dll")) {
         EnsureSymbolRetry();
     }
-    PollDragHoverDesktop(taskbar);
+    if (g_settings.dragHoverShowDesktopMs > 0 && !g_watch.dragProbe) {
+        g_watch.dragProbe = StartUiTimer(DockPolicy::kButtonProbeMs);
+        PollDragHoverDesktop(taskbar);
+    }
     const bool ready = GetPropW(taskbar, kPanelReady) != nullptr;
     if (ready && !g_panelCoordinatorStarted) {
         StartPanelCoordinator();
@@ -4773,31 +5006,69 @@ void CALLBACK PollTimerProc(HWND, UINT, UINT_PTR, DWORD) try {
                 g_panelCounters.mouse, g_panelCounters.keyboard,
                 !!g_panelMouseHook + !!g_panelKeyboardHook, !!g_panelTimer,
                 ready, g_panelCounters.validated);
+            Trace(L"watch mode=%s checks=%llu events=%llu probes=%llu offers=%llu",
+                  WatchModeName(g_watch.mode), g_watch.checks, g_watch.events,
+                  g_watch.probes, g_watch.offers);
+            g_watch.checks = g_watch.events = g_watch.probes = g_watch.offers = 0;
             g_panelCounters = {};
             g_panelCounters.nextSummary = now + kPanelMetricsWindowMs;
         }
     }
-    if (g_hiding || IsTaskbarHiddenOnScreen(taskbar)) {
-        HideCornerTargets();
-        RestoreIntegratedWindowRegion();
+    if (CurrentOwner().generation != owner.generation || g_unloading) {
         return;
     }
-    UpdateGroupedLayout(true);
-    RefreshTaskbarPlacement(taskbar, true);
-    if (g_panelCoordinatorStarted) {
-        try {
-            AttachPanelInput();
-        } catch (...) {
-            Trace(L"panel input unavailable");
+    const bool hidden = IsTaskbarHiddenOnScreen(taskbar);
+    bool partsMissing = false;
+    if (g_hiding || hidden) {
+        HideCornerTargets();
+        RestoreIntegratedWindowRegion();
+        if (CurrentOwner().generation != owner.generation || g_unloading) {
+            return;
         }
+        if (g_settings.groupedDock && !TaskbarAnimating(taskbar)) {
+            partsMissing = !EnsureParts();
+        }
+        if (partsMissing || !hidden || TaskbarAnimating(taskbar)) {
+            RevokeNativeEdge(taskbar);
+        } else if (CurrentOwner().generation == owner.generation) {
+            RefreshNativeEdge(owner);
+        }
+    } else {
+        RevokeNativeEdge(taskbar);
+        UpdateGroupedLayout(true);
+        RefreshTaskbarPlacement(taskbar, true);
+        if (CurrentOwner().generation != owner.generation || g_unloading) {
+            return;
+        }
+        if (g_panelCoordinatorStarted) {
+            try {
+                AttachPanelInput();
+            } catch (...) {
+                Trace(L"panel input unavailable");
+            }
+        }
+        partsMissing = (g_settings.groupedDock || g_settings.cornerTargets ||
+                        g_panelCoordinatorStarted) && !g_parts.root.get();
     }
+    if (CurrentOwner().generation != owner.generation || g_unloading) {
+        return;
+    }
+    // With a separate bridge, only Motion sees every top-level position
+    // change. Retain the old fallback if that relay is unavailable.
+    const bool relayMissing = owner.dispatch != taskbar &&
+                              !GetPropW(taskbar, kEdgeRequest);
+    const bool recovering = partsMissing || relayMissing ||
+                            g_taskbarWindowRegion.restorePending ||
+                            (g_settings.dragHoverShowDesktopMs > 0 && !g_watch.dragProbe);
+    ScheduleWatch(DockPolicy::ChooseWatch(hidden, TaskbarAnimating(taskbar),
+                                          recovering, g_recovery.recovering));
 } catch (...) {
-
+    RevokeNativeEdge(g_taskbar);
     DockFlyout::Clear();
-
     RestoreIntegratedWindowRegion();
     HideCornerTargets();
-    Trace(L"taskbar poll failed");
+    ScheduleWatch(WatchMode::Recovery);
+    Trace(L"taskbar reconciliation failed");
 }
 
 UINT CleanupMessage() {
@@ -4831,7 +5102,21 @@ LRESULT CALLBACK DispatchSubclass(HWND window,
                    g_unloading.load()) {
             CleanupOnUiThread(nullptr);
             return TRUE;
+        } else if (message && message == WatchChangedMessage() && !lp) {
+            if (!wp) {
+                // Motion relays top-level changes to the XAML dispatcher.
+                QueueWatch();
+            } else if (wp == generation && g_watch.queued) {
+                g_watch.queued = false;
+                ++g_watch.events;
+                ReconcileWatch();
+            }
+            return 0;
+        } else if (PlacementChanged(message) && !g_unloading) {
+            RevokeNativeEdge(owner.taskbar);
+            QueueWatch();
         } else if (message && message == RevealSettledMessage() && !wp && !lp) {
+            QueueWatch();
             // The notification carries no generation. Treat it only as a
             // request to sample the current, visible and stationary owner.
             if (!g_unloading.load() && !g_refreshingPlacement &&
@@ -4851,8 +5136,14 @@ LRESULT CALLBACK DispatchSubclass(HWND window,
             return 0;
         } else if (message == WM_TIMER && !lp && wp && !g_unloading.load()) {
             try {
-                if (wp == g_pollTimer) {
-                    PollTimerProc(window, message, wp, 0);
+                if (wp == g_watch.dragProbe) {
+                    ++g_watch.probes;
+                    PollDragHoverDesktop(g_taskbar);
+                    if (!g_watch.timer && GetTickCount64() >= g_watch.nextCheck) {
+                        ReconcileWatch();
+                    }
+                } else if (wp == g_watch.timer) {
+                    ReconcileWatch();
                 } else if (wp == g_dragHoverTimer) {
                     PollDragHoverDesktop(g_taskbar);
                 } else if (wp == g_panelTimer) {
@@ -4905,9 +5196,11 @@ bool StartTaskbarWatch(HWND taskbar) {
         return false;
     }
     ApplyNativeTaskbarAlignment(taskbar);
-    if (!g_pollTimer) {
-        g_pollTimer = StartUiTimer(kPollMs);
-        if (!g_pollTimer) {
+    if (!g_watch.timer && !g_watch.dragProbe) {
+        if (g_settings.dragHoverShowDesktopMs > 0) {
+            g_watch.dragProbe = StartUiTimer(DockPolicy::kButtonProbeMs);
+        }
+        if (!ScheduleWatch(WatchMode::Recovery)) {
             CleanupOnUiThread(nullptr);
             EnsureSymbolRetry();
             return false;
@@ -4915,6 +5208,7 @@ bool StartTaskbarWatch(HWND taskbar) {
     }
     StartFlyoutPlacement();
     StartPanelCoordinator();
+    QueueWatch();
     return true;
 }
 
@@ -4950,6 +5244,7 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
     }
     // A nested show can return before Motion has actually reversed the
     // outer hide. Keep the clip off until that native call unwinds.
+    RevokeNativeEdge(hWnd);
     const bool outerHide = g_hiding;
     g_hiding = outerHide || !show;
     if (show) {
@@ -4980,6 +5275,7 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
         return;
     }
     g_hiding = outerHide;
+    QueueWatch();
 
     if (show && !outerHide) {
         RefreshTaskbarPlacement(hWnd, true);
@@ -5073,8 +5369,10 @@ void WINAPI CleanupOnUiThread(PVOID) {
     }
     g_cleaning = true;
     DockFlyout::Clear();
-    StopUiTimer(g_pollTimer);
-    g_pollTimer = 0;
+    RevokeNativeEdge(owner.taskbar);
+    StopUiTimer(g_watch.timer);
+    StopUiTimer(g_watch.dragProbe);
+    g_watch = {};
     ResetDragHoverDesktop();
     StopPanelCoordinator();
     ForgetParts();
@@ -5481,6 +5779,7 @@ void Wh_ModBeforeUninit() {
     LanguagePicker::Stop();
     StopSymbolRetry();
     const auto owner = CurrentOwner();
+    RevokeNativeEdge(owner.taskbar);
     if (owner.dispatch && LocalWindow(owner.dispatch, owner.thread) &&
         owner.generation && CleanupMessage()) {
         // The subclass checks generation again on the original UI thread.
